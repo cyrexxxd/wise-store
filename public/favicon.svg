@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="252 220 696 696" role="img" aria-label="Wise Store">
+  <g transform="translate(600, 625) scale(1.28)">
+    <polygon points="-260,-150 -173,-200 -86,-150 -173,-100" fill="#F4A261"/>
+    <polygon points="-260,-150 -173,-100 -173,200 -260,150" fill="#E76F51"/>
+    <polygon points="-173,-100 -86,-150 -86,50 -173,100" fill="#2B192E"/>
+    <polygon points="-173,100 -86,50 0,100 -86,150" fill="#F4A261"/>
+    <polygon points="-173,100 -86,150 0,100 0,200 -173,200" fill="#E76F51"/>
+    <polygon points="-86,-50 0,-100 86,-50 0,0" fill="#F4A261"/>
+    <polygon points="-86,-50 0,0 0,200 -86,150" fill="#E76F51"/>
+    <polygon points="0,0 86,-50 86,150 0,200" fill="#2B192E"/>
+    <polygon points="86,50 173,0 260,50 173,100" fill="#F4A261"/>
+    <polygon points="86,150 86,50 173,100 173,200" fill="#E76F51"/>
+    <polygon points="86,-150 173,-200 260,-150 173,-100" fill="#F4A261"/>
+    <polygon points="86,-150 173,-100 173,100 86,50" fill="#E76F51"/>
+    <polygon points="173,-100 260,-150 260,150 173,200" fill="#2B192E"/>
+    <polygon points="0,-290 86,-240 0,-190 -86,-240" fill="#F4A261"/>
+    <polygon points="-86,-240 0,-190 0,-130 -86,-180" fill="#E76F51"/>
+    <polygon points="0,-190 86,-240 86,-180 0,-130" fill="#2B192E"/>
+  </g>
+</svg>

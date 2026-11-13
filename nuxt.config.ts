@@ -11,6 +11,14 @@ export default defineNuxtConfig({
   app: {
     head: {
       htmlAttrs: { lang: 'ru' },
+      // Иконки сделаны из public/logo.svg (квадратная обрезка); robots.txt и sitemap.xml — тоже в public.
+      link: [
+        { rel: 'icon', href: '/favicon.ico', sizes: '48x48' },
+        { rel: 'icon', href: '/favicon.svg', type: 'image/svg+xml' },
+        { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' },
+        { rel: 'manifest', href: '/site.webmanifest' },
+      ],
+      meta: [{ name: 'theme-color', content: '#0D0D0F' }],
       // Шрифты (Monocraft, Onest) лежат в public/fonts и подключаются @font-face из store.css —
       // внешних хостов для шрифтов нет, CSP пускает только свой origin (WEB-004).
     },
