@@ -36,10 +36,10 @@ onBeforeUnmount(() => clearTimeout(timer))
 </script>
 
 <template>
-  <section>
-    <div class="sec-head tone-claws">
+  <section class="stack">
+    <div class="page-card">
       <h1>Оплата в Kaspi</h1>
-      <p v-if="order">Заказ №{{ order.invId }} · {{ formatKzt(order.amount) }}<template v-if="order.test"> · тестовый режим (без выдачи)</template></p>
+      <p v-if="order">Заказ №{{ order.invId }} · <span class="price-num">{{ formatKzt(order.amount) }}</span><template v-if="order.test"> · тестовый режим (без выдачи)</template></p>
     </div>
 
     <p v-if="notFound" class="grid-empty">Заказ не найден. Проверьте ссылку или напишите в поддержку.</p>
@@ -64,13 +64,13 @@ onBeforeUnmount(() => clearTimeout(timer))
     <div v-else-if="order.state === 'refunded'" class="kaspi-fail">
       <h2>Оплата возвращена</h2>
       <p>По этому заказу оформлен возврат денег в Kaspi. Вопросы — в поддержку.</p>
-      <NuxtLink class="btn btn-pink" to="/contacts">Контакты</NuxtLink>
+      <NuxtLink class="btn" to="/contacts">Контакты</NuxtLink>
     </div>
 
     <div v-else-if="order.legacy" class="kaspi-fail">
       <h2>Счёт больше не проверяется</h2>
       <p>Если вы оплатили — напишите в поддержку, заказ №{{ order.invId }}. Если нет — корзина сохранилась, оформите заново.</p>
-      <NuxtLink class="btn btn-pink" to="/contacts">Контакты</NuxtLink>
+      <NuxtLink class="btn" to="/contacts">Контакты</NuxtLink>
     </div>
 
     <div v-else class="kaspi-fail">
@@ -78,7 +78,7 @@ onBeforeUnmount(() => clearTimeout(timer))
       <p v-if="order.providerStatus === 'error' || order.providerStatus === 'lost'">Проверьте номер Kaspi и оформите заказ ещё раз.</p>
       <p v-else>Счёт {{ order.providerStatus === 'expired' ? 'истёк' : 'отменён' }}. Если вы всё же успели оплатить — покупка придёт
         автоматически, страница продолжает проверять. Если нет — корзина сохранилась, оформите заново.</p>
-      <NuxtLink class="btn btn-pink" to="/">В магазин</NuxtLink>
+      <NuxtLink class="btn" to="/">В магазин</NuxtLink>
     </div>
   </section>
 </template>

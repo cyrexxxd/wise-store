@@ -9,10 +9,3 @@ export function formatPrice(amount: number): string {
 export function formatKzt(kzt: number): string {
   return `${formatPrice(kzt)} ₸`
 }
-
-/// Подсказка для игроков из России: «≈ 720 ₽» по курсу из конфига, до десятков. Только ориентир —
-/// списывается сумма в тенге, в рублях её пересчитывает банк.
-export function approxRub(kzt: number, kztPerRub: number): string {
-  if (!(kztPerRub > 0)) return ''
-  return `≈ ${formatPrice(Math.round(kzt / kztPerRub / 10) * 10)} ₽`
-}

@@ -1,11 +1,11 @@
 import type { Config } from 'tailwindcss'
 
-// Витрина не строится из Tailwind-утилит покомпонентно — она портирует уже готовый
-// дизайн-макет (store.css, T-13) один в один, поэтому основной вид даёт store.css.
-// Tailwind здесь даёт preflight + доступ к утилитам там, где это быстрее, чем писать
-// точечный CSS в новых компонентах (например, разметка карточек в Vue-шаблонах).
-// Токены продублированы из store.css :root, чтобы Tailwind-утилиты (bg-accent, text-ink
-// и т.п.) могли переиспользовать ту же палитру без рассинхронизации значений руками.
+// Витрина не строится из Tailwind-утилит покомпонентно — весь вид (WEB-004, стиль pvphq.com)
+// даёт store.css (токены, шрифты, каркас, общие компоненты) и theme.css (разделы).
+// Tailwind здесь даёт только утилиты там, где это быстрее, чем писать точечный CSS.
+// Токены продублированы из store.css :root (цвета, шрифты) — менять в обоих местах,
+// иначе Tailwind-утилиты (bg-accent, text-ink, font-pixel и т.п.) разойдутся с основным видом.
+// Линии (--line) — полупрозрачные rgba, как в store.css.
 export default <Partial<Config>>{
   darkMode: 'class',
   // store.css уже даёт полный сброс (* { box-sizing: border-box }, явные margin/line-height
@@ -27,23 +27,22 @@ export default <Partial<Config>>{
   theme: {
     extend: {
       fontFamily: {
-        display: ['Rubik', 'Trebuchet MS', 'sans-serif'],
+        pixel: ['Monocraft', 'ui-monospace', 'monospace'],
         body: ['Onest', 'Segoe UI', 'system-ui', 'sans-serif'],
-        mono: ['JetBrains Mono', 'ui-monospace', 'monospace'],
       },
       colors: {
-        bg: '#121018',
-        'bg-2': '#17141E',
-        surface: '#1C1926',
-        'surface-2': '#242030',
-        line: '#2C2838',
-        'line-hi': '#3A3448',
-        ink: '#F1EEF7',
-        'ink-2': '#B7B0C6',
-        muted: '#837C93',
-        accent: '#8C6DFF',
-        'accent-hi': '#A992FF',
-        'accent-ink': '#161225',
+        bg: '#0D0D0F',
+        'bg-2': '#141417',
+        surface: '#141417',
+        'surface-2': '#1A1A1E',
+        line: 'rgba(255, 255, 255, 0.1)',
+        'line-hi': 'rgba(255, 255, 255, 0.2)',
+        ink: '#FFFFFF',
+        'ink-2': '#AAAAAA',
+        muted: '#77777D',
+        accent: '#F5A623',
+        'accent-hi': '#FFC04D',
+        'accent-ink': '#1A1206',
       },
     },
   },

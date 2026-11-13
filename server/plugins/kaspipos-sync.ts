@@ -3,9 +3,13 @@
 /// если владелец вернул деньги в Kaspi Pay, заказ помечается refunded и невыданное не выдаётся.
 /// Раз в 10 минут, даже без ждущих заказов, проверяется, что сессия кассира жива: умерла — оплата Kaspi скрывается и в лог пишется ошибка (её ловит монитор).
 /// Работает, если заданы NUXT_KASPIPOS_*.
+/// Раз в 5 минут (и без Kaspi — нужна только база) освобождаются резервы промокодов с истёкшим сроком (WEB-005):
+/// lost-счёт не нашёлся за 25 ч, неоплаченная Robokassa. Лимит кода от этого не зависит (оформление само не считает
+/// просроченные резервы и чистит их по своему коду), очистка приводит статусы в порядок для админки.
 import { checkSession, getRemoteInvoice, KaspiPosError } from '../utils/kaspipos'
 import { applyKaspiPosInvoice, syncKaspiPosOrder } from '../utils/kaspiposSync'
 import { kaspiOrdersToSync, kaspiposPaidUndelivered } from '../utils/orders'
+import { releaseExpiredPromoHolds } from '../utils/promoReservations'
 
 const TICK_MS = 30_000
 const OLD_EVERY_TICKS = 10
@@ -16,12 +20,26 @@ export default defineNitroPlugin(() => {
   let tickNo = 0
   const tick = async () => {
     const cfg = useKaspiPos()
-    if (!cfg || !useRuntimeConfig().databaseUrl || running) return
+    if (!useRuntimeConfig().databaseUrl || running) return
+    // без Kaspi база нужна только для очистки резервов — не чаще раза в 5 минут
+    if (!cfg && (tickNo + 1) % OLD_EVERY_TICKS !== 0) {
+      tickNo++
+      return
+    }
     running = true
     tickNo++
     let talked = false
     try {
       const db = await useDb()
+      if (tickNo % OLD_EVERY_TICKS === 0) {
+        try {
+          const released = await releaseExpiredPromoHolds(db)
+          if (released) console.info(`[promo] освобождено просроченных резервов промокодов: ${released}`)
+        } catch (error) {
+          console.warn('[promo] очистка резервов не удалась', error instanceof Error ? error.message : error)
+        }
+      }
+      if (!cfg) return
       const allowTestDelivery = String(useRuntimeConfig().deliveryAllowTest) === '1'
       for (const o of await kaspiOrdersToSync(db)) {
         // старше часа (и потерянные, lost) — раз в 5 минут

@@ -1,17 +1,20 @@
 <script setup lang="ts">
-// Общий каркас витрины (T-14): иконки, фон, шапка, подвал и модалка корзины были
-// продублированы в каждом HTML-мокапе — здесь это один layout по конвенции Nuxt.
+// Общий каркас витрины (WEB-004, как store.pvphq.com): слева сайдбар с меню разделов и корзиной,
+// справа контент страницы, внизу подвал в одну строку, под всем — панорама сервера.
+// Меньше 900px сайдбар становится верхней панелью (store.css).
 </script>
 
 <template>
-  <div>
+  <div class="shell">
     <IconSprite />
-    <BackgroundFx />
-    <SiteHeader />
+    <BackgroundPanorama />
 
-    <main class="wrap">
-      <slot />
-    </main>
+    <div class="frame wrap">
+      <SiteHeader />
+      <main class="content">
+        <slot />
+      </main>
+    </div>
 
     <SiteFooter />
     <CartModal />

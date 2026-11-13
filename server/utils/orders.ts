@@ -8,6 +8,8 @@
 /// Тестовый заказ (Robokassa IsTest) выдачу НЕ получает — иначе тестовая «оплата» раздавала бы товар даром;
 /// исключение — явный allowTestDelivery (только локальный стенд).
 import { deliveryCommands, type CheckoutLine } from './catalog'
+import { notifyAlert } from './discord'
+import { checkPromo, releasePromoUse, reservePromoUse, settlePromoUse } from './promoReservations'
 import { sameAmount } from './robokassa'
 
 export interface Db {
@@ -53,6 +55,38 @@ CREATE TABLE IF NOT EXISTS deliveries (
   UNIQUE (inv_id, line_no)
 );
 CREATE INDEX IF NOT EXISTS deliveries_queue ON deliveries (status, lower(nick), inv_id, line_no);
+CREATE TABLE IF NOT EXISTS promo_codes (
+  id           INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  code         TEXT NOT NULL UNIQUE CHECK (code ~ '^[A-Z0-9_-]{3,32}$'),
+  kind         TEXT NOT NULL CHECK (kind IN ('percent','fixed')),
+  value        INTEGER NOT NULL CHECK (value > 0 AND (kind <> 'percent' OR value <= 100)),
+  scope        TEXT NOT NULL CHECK (scope IN ('all','type','slugs')),
+  scope_type   TEXT CHECK (scope_type IN ('rank','currency')),
+  scope_slugs  TEXT[],
+  expires_at   TIMESTAMPTZ,
+  max_uses     INTEGER CHECK (max_uses IS NULL OR max_uses > 0),
+  active       BOOLEAN NOT NULL DEFAULT true,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  disabled_at  TIMESTAMPTZ,
+  CHECK ((scope = 'all' AND scope_type IS NULL AND scope_slugs IS NULL)
+      OR (scope = 'type' AND scope_type IS NOT NULL AND scope_slugs IS NULL)
+      OR (scope = 'slugs' AND scope_type IS NULL AND cardinality(scope_slugs) > 0))
+);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS promo_id INTEGER;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS promo_code TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS subtotal_kzt NUMERIC(12,2);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount_kzt NUMERIC(12,2);
+CREATE TABLE IF NOT EXISTS promo_uses (
+  id           INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  promo_id     INTEGER NOT NULL REFERENCES promo_codes(id),
+  inv_id       INTEGER NOT NULL UNIQUE REFERENCES orders(inv_id),
+  state        TEXT NOT NULL DEFAULT 'reserved' CHECK (state IN ('reserved','used','released')),
+  reserved_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  hold_until   TIMESTAMPTZ NOT NULL,
+  settled_at   TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS promo_uses_taken ON promo_uses (promo_id, state, hold_until);
+CREATE INDEX IF NOT EXISTS promo_uses_due ON promo_uses (hold_until) WHERE state = 'reserved';
 `
 
 export async function ensureSchema(db: Db): Promise<void> {
@@ -63,14 +97,33 @@ export async function ensureSchema(db: Db): Promise<void> {
 /// В старых строках БД бывают и другие значения provider — такие заказы только показываются, не сверяются.
 export type Provider = 'robokassa' | 'kaspipos'
 
+/// Снимок промокода в заказе: код хранится строкой, чтобы заказ и уведомление показывали его и после выключения.
+export interface OrderPromo { promoId: number; code: string; subtotal: number; discount: number }
+
 /// Новый заказ. token — секрет страницы ожидания оплаты (номер заказа последовательный, по нему одному статус не отдаём).
+/// totalKzt — сумма к оплате (после скидки, если есть promo): её же выставляет счёт и сверяет markPaid.
 export async function createOrder(db: Db, nick: string, lines: readonly CheckoutLine[], totalKzt: number, isTest: boolean,
-  provider: Provider = 'robokassa', phoneHash: string | null = null): Promise<{ invId: number; token: string }> {
+  provider: Provider = 'robokassa', phoneHash: string | null = null, promo: OrderPromo | null = null): Promise<{ invId: number; token: string }> {
   const rows = await db.query<{ inv_id: number; public_token: string }>(
-    'INSERT INTO orders (nick, items, amount_kzt, is_test, provider, phone_hash) VALUES ($1, $2::jsonb, $3, $4, $5, $6) RETURNING inv_id, public_token::text AS public_token',
-    [nick, JSON.stringify(lines), totalKzt, isTest, provider, phoneHash],
+    `INSERT INTO orders (nick, items, amount_kzt, is_test, provider, phone_hash, promo_id, promo_code, subtotal_kzt, discount_kzt)
+     VALUES ($1, $2::jsonb, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING inv_id, public_token::text AS public_token`,
+    [nick, JSON.stringify(lines), totalKzt, isTest, provider, phoneHash, promo?.promoId ?? null, promo?.code ?? null, promo?.subtotal ?? null, promo?.discount ?? null],
   )
   return { invId: Number(rows[0]!.inv_id), token: rows[0]!.public_token }
+}
+
+/// Заказ с промокодом — одной транзакцией: строка кода блокируется (FOR UPDATE), ограничения и скидка
+/// проверяются заново по актуальной корзине, затем создаются заказ на сумму со скидкой и резерв использования.
+/// Сбой на любом шаге откатывает всё — заказа без резерва или резерва без заказа не бывает.
+/// Код не подошёл — PromoError (заказ не создаётся, счёт не выставляется).
+export async function createOrderWithPromo(db: Db, nick: string, lines: readonly CheckoutLine[], isTest: boolean,
+  provider: Provider, phoneHash: string | null, code: string): Promise<{ invId: number; token: string; total: number } & OrderPromo> {
+  return db.tx(async (q) => {
+    const p = await checkPromo(q, code, lines, true)
+    const order = await createOrder(q, nick, lines, p.total, isTest, provider, phoneHash, p)
+    await reservePromoUse(q, p.promoId, order.invId)
+    return { ...order, promoId: p.promoId, code: p.code, subtotal: p.subtotal, discount: p.discount, total: p.total }
+  })
 }
 
 /// Счёт у платёжного сервиса выставлен — запомнить его id (для вебхука и сверки статуса).
@@ -150,8 +203,22 @@ export async function kaspiposPaidUndelivered(db: Db, limit = 20): Promise<Array
   return rows.map((r) => ({ invId: Number(r.inv_id), providerRef: r.provider_ref }))
 }
 
+/// Статусы провайдера, после которых счёта к оплате точно нет: Kaspi подтвердил отмену/истечение или
+/// отказал при выставлении (error). Резерв промокода такого заказа освобождается вместе с записью статуса.
+/// lost сюда НЕ входит: счёт мог создаться и ещё ищется — резерв держится до hold_until (25 ч).
+const RELEASE_PROMO_ON = new Set(['cancelled', 'expired', 'error'])
+
 export async function setProviderStatus(db: Db, invId: number, status: string): Promise<void> {
-  await db.query('UPDATE orders SET provider_status = $2 WHERE inv_id = $1', [invId, status])
+  if (!RELEASE_PROMO_ON.has(status)) {
+    await db.query('UPDATE orders SET provider_status = $2 WHERE inv_id = $1', [invId, status])
+    return
+  }
+  // одной транзакцией; UPDATE блокирует строку заказа — как FOR UPDATE в markPaid, поэтому освобождение
+  // и списание резерва одного заказа идут строго по очереди
+  await db.tx(async (q) => {
+    await q.query('UPDATE orders SET provider_status = $2 WHERE inv_id = $1', [invId, status])
+    await releasePromoUse(q, invId)
+  })
 }
 
 export interface OrderView {
@@ -209,9 +276,13 @@ export type PaidResult = 'paid' | 'paid_test' | 'already_paid' | 'unknown_order'
 /// Обработка проверенного (по подписи) уведомления: один раз переводит заказ в paid и создаёт строки
 /// выдачи. Повтор уведомления — already_paid без новых строк (блокировка строки + UNIQUE(inv_id, line_no)).
 /// Тестовый заказ — paid_test: оплачен, но строк выдачи нет (если не allowTestDelivery).
+/// Промокод заказа переходит reserved → used в той же транзакции. Если резерв к оплате уже был освобождён
+/// (поздняя оплата после отмены/истечения счёта) — оплата проходит и использование засчитывается (покупатель
+/// заплатил сумму со скидкой), но владельцу уходит тревога: лимит кода мог быть превышен, нужна ручная сверка.
 export async function markPaid(db: Db, invId: number, outSum: string, raw: Record<string, unknown>,
   opts: { allowTestDelivery?: boolean; provider?: Provider; forceTest?: boolean; isTest?: boolean } = {}): Promise<PaidResult> {
-  return db.tx(async (q) => {
+  let latePromo = false
+  const result = await db.tx<PaidResult>(async (q) => {
     const rows = await q.query<{ nick: string; items: unknown; amount_kzt: string; status: string; is_test: boolean; provider: string }>(
       'SELECT nick, items, amount_kzt, status, is_test, provider FROM orders WHERE inv_id = $1 FOR UPDATE',
       [invId],
@@ -224,6 +295,7 @@ export async function markPaid(db: Db, invId: number, outSum: string, raw: Recor
     if (order.status === 'paid') return 'already_paid'
     if (order.status === 'refunded') return 'refunded'
     await q.query("UPDATE orders SET status = 'paid', paid_at = now(), result_raw = $2::jsonb WHERE inv_id = $1", [invId, JSON.stringify(raw)])
+    latePromo = (await settlePromoUse(q, invId)) === 'late'
     // тестовый заказ или тестовая (песочная) оплата — без выдачи
     // isTest (если передан) — решение платёжного сервиса об этой оплате; иначе — флаг заказа
     const test = opts.isTest ?? (order.is_test || Boolean(opts.forceTest))
@@ -237,6 +309,12 @@ export async function markPaid(db: Db, invId: number, outSum: string, raw: Recor
     }
     return 'paid'
   })
+  // тревога — после коммита: оплата уже записана, уведомление её не задерживает
+  if (latePromo) {
+    console.error(`[promo] заказ ${invId} оплачен после освобождения резерва промокода — лимит кода мог быть превышен, сверить вручную`)
+    notifyAlert(`Заказ #${invId} оплачен после отмены/истечения счёта: промокод засчитан сверх резерва — проверить лимит кода вручную`)
+  }
+  return result
 }
 
 export interface PendingDelivery {

@@ -2,11 +2,15 @@ import { describe, expect, it } from 'vitest'
 import {
   addCartItem,
   cartItemCount,
+  cartKey,
   cartTotal,
   changeCartItemQty,
+  currentPromo,
+  normalizePromoInput,
   parseCartItems,
   removeCartItem,
   type CartItem,
+  type PromoPreview,
 } from './useCart'
 
 function makeItem(overrides: Partial<CartItem> = {}): CartItem {
@@ -111,5 +115,34 @@ describe('cartTotal', () => {
 
   it('is zero for an empty cart', () => {
     expect(cartTotal([])).toBe(0)
+  })
+})
+
+describe('promo code in the cart (WEB-005)', () => {
+  const items = [makeItem({ slug: 'role-cat', qty: 1 }), makeItem({ slug: 'claws-100', qty: 2 })]
+  const preview: PromoPreview = { code: 'SALE10', subtotal: 2599, discount: 260, total: 2339, cartKey: cartKey(items) }
+
+  it('cart key depends on slugs and quantities, not on line order', () => {
+    expect(cartKey(items)).toBe(cartKey([...items].reverse()))
+    expect(cartKey(items)).not.toBe(cartKey(changeCartItemQty(items, 'claws-100', 1)))
+    expect(cartKey([])).toBe('')
+  })
+
+  it('normalizes typed codes: no spaces, upper case', () => {
+    expect(normalizePromoInput(' sale 10 ')).toBe('SALE10')
+    expect(normalizePromoInput('')).toBe('')
+  })
+
+  it('a preview is shown only for the same cart and the same code', () => {
+    expect(currentPromo(preview, items, 'sale10')).toBe(preview)
+    expect(currentPromo(preview, [...items].reverse(), 'SALE10')).toBe(preview)
+    // корзина изменилась — скидка сброшена до новой проверки сервером
+    expect(currentPromo(preview, changeCartItemQty(items, 'role-cat', 1), 'SALE10')).toBeNull()
+    expect(currentPromo(preview, removeCartItem(items, 'claws-100'), 'SALE10')).toBeNull()
+    expect(currentPromo(preview, [], 'SALE10')).toBeNull()
+    // код в поле изменили или стёрли
+    expect(currentPromo(preview, items, 'SALE20')).toBeNull()
+    expect(currentPromo(preview, items, '')).toBeNull()
+    expect(currentPromo(null, items, 'SALE10')).toBeNull()
   })
 })

@@ -4,8 +4,8 @@ useSeoMeta({ title: 'Оплата не прошла', robots: 'noindex' })
 </script>
 
 <template>
-  <section>
-    <div class="sec-head">
+  <section class="stack">
+    <div class="page-card">
       <h1>Оплата не прошла</h1>
       <p>Платёж отменён или отклонён банком — деньги не списаны, покупка не выдана. Корзина сохранилась, можно попробовать ещё раз.</p>
       <p>
@@ -14,6 +14,6 @@ useSeoMeta({ title: 'Оплата не прошла', robots: 'noindex' })
         и укажите ник и время оплаты.
       </p>
     </div>
-    <NuxtLink class="btn btn-gold" to="/">Вернуться в магазин</NuxtLink>
+    <div><NuxtLink class="btn btn-gold btn-lg" to="/">Вернуться в магазин</NuxtLink></div>
   </section>
 </template>

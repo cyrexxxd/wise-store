@@ -1,12 +1,16 @@
-/// POST /api/checkout { nick, items: [{ slug, qty }], method: 'kaspi' | 'card', phone? }
+/// POST /api/checkout { nick, items: [{ slug, qty }], method: 'kaspi' | 'card', phone?, promo? }
 ///  card  → { url } — ссылка на оплату Robokassa;
 ///  kaspi → { pay: '/pay/<InvId>?t=<token>' } — счёт выставлен в Kaspi на номер покупателя, страница ждёт оплату.
 ///         Счёт выставляется напрямую от кассира Kaspi Pay (kaspipos).
 /// Цены и состав — из каталога в репозитории, браузер присылает только slug и количество.
+/// promo — строка кода (WEB-005): скидку, сумму и лимит сервер считает сам, в одной транзакции с заказом.
+/// Код не подошёл (истёк, исчерпан, не к этим товарам) — 409 { message, promo: true }, заказа и счёта нет:
+/// по полной цене молча не выставляем — покупатель убирает код в корзине и оформляет заново.
 import { validateCheckout } from '../utils/catalog'
 import { createRemoteInvoice, invoiceDescription, KaspiPosError, kaspiUserMessage } from '../utils/kaspipos'
-import { createOrder, kaspiInvoicesToday, openKaspiInvoicesForPhone, setProviderRef, setProviderStatus } from '../utils/orders'
+import { createOrder, createOrderWithPromo, kaspiInvoicesToday, openKaspiInvoicesForPhone, setProviderRef, setProviderStatus, type Db, type Provider } from '../utils/orders'
 import { normalizeKzPhone, phoneHash } from '../utils/phone'
+import { normalizePromoCode, PROMO_MESSAGES, PromoError } from '../utils/promocodes'
 import { allowRequest } from '../utils/rateLimit'
 import { paymentUrl } from '../utils/robokassa'
 
@@ -14,7 +18,7 @@ import { paymentUrl } from '../utils/robokassa'
 const MAX_OPEN_PER_PHONE = 2
 
 export default defineEventHandler(async (event) => {
-  const body = await readBody<{ nick?: unknown; items?: unknown; method?: unknown; phone?: unknown }>(event)
+  const body = await readBody<{ nick?: unknown; items?: unknown; method?: unknown; phone?: unknown; promo?: unknown }>(event)
   const method = body?.method === 'kaspi' ? 'kaspi' : 'card'
   const robokassa = method === 'card' ? useRobokassa() : null
   const kaspipos = method === 'kaspi' && !kaspiPosDead() ? useKaspiPos() : null
@@ -33,9 +37,13 @@ export default defineEventHandler(async (event) => {
   if (method === 'kaspi' && !phone) {
     throw createError({ statusCode: 400, data: { message: 'Укажите номер Kaspi в формате 8 7XX XXX XX XX.' } })
   }
+  // пустая строка/null — без кода; непустая, но не по формату — тот же нейтральный отказ, что и «нет такого»
+  const promoRaw = typeof body?.promo === 'string' ? body.promo.trim() : ''
+  const promoCode = promoRaw ? normalizePromoCode(promoRaw) : null
+  if (promoRaw && !promoCode) throw createError({ statusCode: 409, data: { message: PROMO_MESSAGES.not_found, promo: true } })
   const what = checked.lines.map((l) => (l.qty > 1 ? `${l.name} ×${l.qty}` : l.name)).join(', ')
 
-  let db
+  let db: Db
   try {
     db = await useDb()
   } catch (error) {
@@ -43,15 +51,23 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 502, data: { message: 'Не получилось создать заказ. Попробуйте через минуту.' } })
   }
 
-  if (method === 'card') {
-    let order
+  // суженный (ok: true) результат проверки — во вложенную функцию сужение по checked.ok не переходит
+  const cart = checked
+  /// Заказ на сумму к оплате: без кода — по каталогу, с кодом — в транзакции с резервом использования.
+  async function newOrder(isTest: boolean, provider: Provider, hash: string | null): Promise<{ invId: number; token: string; total: number }> {
     try {
-      order = await createOrder(db, checked.nick, checked.lines, checked.total, robokassa!.isTest, 'robokassa')
+      if (!promoCode) return { ...(await createOrder(db, cart.nick, cart.lines, cart.total, isTest, provider, hash)), total: cart.total }
+      return await createOrderWithPromo(db, cart.nick, cart.lines, isTest, provider, hash, promoCode)
     } catch (error) {
+      if (error instanceof PromoError) throw createError({ statusCode: 409, data: { message: error.message, promo: true } })
       console.error('[checkout] заказ не создан', error)
       throw createError({ statusCode: 502, data: { message: 'Не получилось создать заказ. Попробуйте через минуту.' } })
     }
-    return { url: paymentUrl(robokassa!, { invId: order.invId, kzt: checked.total, description: `wisepvp.net #${order.invId}: ${what} → ${checked.nick}` }) }
+  }
+
+  if (method === 'card') {
+    const order = await newOrder(robokassa!.isTest, 'robokassa', null)
+    return { url: paymentUrl(robokassa!, { invId: order.invId, kzt: order.total, description: `wisepvp.net #${order.invId}: ${what} → ${checked.nick}` }) }
   }
 
   // Kaspi: лимиты до выставления счёта (номер в базе — только хэш)
@@ -64,26 +80,29 @@ export default defineEventHandler(async (event) => {
     console.error(`[checkout] дневной бюджет счетов Kaspi (${dailyLimit}) исчерпан`)
     throw createError({ statusCode: 429, data: { message: 'Оплата через Kaspi на сегодня недоступна — оплатите картой или попробуйте завтра.' } })
   }
-  const order = await createOrder(db, checked.nick, checked.lines, checked.total, false, 'kaspipos', hash)
+  const order = await newOrder(false, 'kaspipos', hash)
   const pay = `/pay/${order.invId}?t=${order.token}`
   let ref: number
   try {
-    ref = await createRemoteInvoice(kaspipos!, kaspiposFetch, { phone8: phone!, kzt: checked.total, comment: invoiceDescription(order.invId, what) })
+    // сумма — из заказа (после скидки): её же сверит markPaid с оплатой Kaspi
+    ref = await createRemoteInvoice(kaspipos!, kaspiposFetch, { phone8: phone!, kzt: order.total, comment: invoiceDescription(order.invId, what) })
     markKaspiPosAlive()
   } catch (error) {
     console.error(`[checkout] счёт Kaspi (кассир) для заказа ${order.invId} не выставлен`, error instanceof Error ? error.message : error)
     if (error instanceof KaspiPosError && error.sessionDead) {
-      // сессия/версия: Kaspi не принял запрос кассира — счёта нет; заказ закрываем, оплату скрываем
+      // сессия/версия: Kaspi не принял запрос кассира — счёта нет; заказ закрываем (и резерв промокода), оплату скрываем
       markKaspiPosDead(error.message)
       await setProviderStatus(db, order.invId, 'error').catch(() => {})
       throw createError({ statusCode: 503, data: { message: kaspiUserMessage(error) } })
     }
     if (error instanceof KaspiPosError && error.definitiveRejection) {
-      // внятный отказ Kaspi (неверный номер и т.п.) — счёта нет: страница сразу покажет ошибку, сверка заказ не трогает
+      // внятный отказ Kaspi (неверный номер и т.п.) — счёта нет: страница сразу покажет ошибку, сверка заказ не трогает,
+      // резерв промокода освобождается (setProviderStatus)
       await setProviderStatus(db, order.invId, 'error').catch(() => {})
       throw createError({ statusCode: 502, data: { message: kaspiUserMessage(error) } })
     }
-    // сеть, таймаут, 5xx, непонятный ответ — счёт мог создаться: сверка найдёт его по комментарию, покупатель ждёт
+    // сеть, таймаут, 5xx, непонятный ответ — счёт мог создаться: сверка найдёт его по комментарию, покупатель ждёт;
+    // резерв промокода держится (не найдётся — lost, затем освобождение по сроку резерва)
     return { pay }
   }
   try {

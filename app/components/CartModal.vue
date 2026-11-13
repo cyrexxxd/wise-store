@@ -2,11 +2,12 @@
 // Модалка корзины. "Перейти к оплате" отправляет ник, состав корзины и способ оплаты на /api/checkout.
 // Kaspi (напрямую от кассира Kaspi Pay): сервер выставляет счёт на номер покупателя → страница /pay/<заказ> ждёт оплату.
 // Выдачу делает плагин WiseDelivery. Оплата картой (Robokassa) на сервере осталась, но в корзине скрыта — магазин не активирован.
-import { useCart } from '~/composables/useCart'
-import { approxRub, formatKzt } from '~/utils/formatPrice'
+// Промокод (WEB-005): скидку считает только сервер — превью через /api/promocodes/validate, при оформлении /api/checkout
+// пересчитывает всё заново. Код, который не прошёл проверку, оплату блокирует: по полной цене — только после «Убрать».
+import { cartKey, normalizePromoInput, useCart } from '~/composables/useCart'
+import { formatKzt } from '~/utils/formatPrice'
 
-const { items, nick, isOpen, count, total, changeQty, remove, close } = useCart()
-const { kztPerRub } = useRuntimeConfig().public
+const { items, nick, isOpen, count, promoInput, promoPreview, promo, payable, changeQty, remove, close } = useCart()
 
 // способы оплаты, подключённые на сервере; в корзине сейчас только Kaspi
 const { data: methods } = useFetch<{ kaspi: boolean; card: boolean }>('/api/checkout/methods', { key: 'checkout-methods', server: false })
@@ -54,19 +55,76 @@ const phoneHint = computed(() => {
 const isSubmitting = ref(false)
 const submitError = ref<string | null>(null)
 
+// ── промокод ──
+const promoChecking = ref(false)
+const promoError = ref<string | null>(null)
+// введён код, но скидка для этой корзины не подтверждена сервером — оплачивать нельзя, пока код не применят или не уберут
+const promoPending = computed(() => normalizePromoInput(promoInput.value) !== '' && !promo.value)
+let promoSeq = 0
+
+async function applyPromo() {
+  const code = normalizePromoInput(promoInput.value)
+  if (!code || !items.value.length) return
+  promoInput.value = code
+  promoError.value = null
+  promoChecking.value = true
+  const key = cartKey(items.value)
+  // ответ на устаревший запрос (корзину успели поменять ещё раз) не применяется
+  const seq = ++promoSeq
+  try {
+    const res = await $fetch<{ code: string; subtotal: number; discount: number; total: number }>('/api/promocodes/validate', {
+      method: 'POST',
+      body: { code, items: items.value.map((i) => ({ slug: i.slug, qty: i.qty })) },
+    })
+    if (seq === promoSeq) promoPreview.value = { ...res, cartKey: key }
+  } catch (error) {
+    if (seq !== promoSeq) return
+    promoPreview.value = null
+    promoError.value = errorMessage(error, 'Не получилось проверить промокод. Попробуйте ещё раз.')
+  } finally {
+    if (seq === promoSeq) promoChecking.value = false
+  }
+}
+
+function removePromo() {
+  promoSeq++
+  promoInput.value = ''
+  promoPreview.value = null
+  promoError.value = null
+  promoChecking.value = false
+  submitError.value = null
+}
+
+function onPromoInput() {
+  promoError.value = null
+}
+
+// корзина изменилась — превью устарело (currentPromo уже не показывает скидку); применённый код проверяем заново
+let recheckTimer: ReturnType<typeof setTimeout> | undefined
+watch(() => cartKey(items.value), (key) => {
+  const applied = promoPreview.value
+  if (!applied || applied.cartKey === key || applied.code !== normalizePromoInput(promoInput.value)) return
+  clearTimeout(recheckTimer)
+  if (!items.value.length) return
+  recheckTimer = setTimeout(applyPromo, 400)
+})
+
 const nickOk = computed(() => nick.value.trim().length > 0)
-const canSubmit = computed(() => items.value.length > 0 && nickOk.value && methodReady.value && phoneOk.value && !isSubmitting.value)
+const canSubmit = computed(() => items.value.length > 0 && nickOk.value && methodReady.value && phoneOk.value
+  && !promoPending.value && !promoChecking.value && !isSubmitting.value)
 const payLabel = computed(() => {
   if (isSubmitting.value) return 'Оформляем…'
   if (!methodReady.value) return 'Оплата временно недоступна'
   if (!nickOk.value) return 'Укажите ник в игре'
   if (!phoneOk.value) return 'Укажите номер Kaspi'
+  if (promoChecking.value) return 'Проверяем промокод…'
+  if (promoPending.value) return 'Примените или уберите промокод'
   return 'Выставить счёт в Kaspi'
 })
 
-function errorMessage(error: unknown): string {
+function errorMessage(error: unknown, fallback = 'Не получилось перейти к оплате. Попробуйте ещё раз.'): string {
   const data = (error as { data?: { data?: { message?: unknown } } })?.data?.data
-  return typeof data?.message === 'string' ? data.message : 'Не получилось перейти к оплате. Попробуйте ещё раз.'
+  return typeof data?.message === 'string' ? data.message : fallback
 }
 
 async function submitOrder() {
@@ -76,15 +134,28 @@ async function submitOrder() {
   try {
     const res = await $fetch<{ pay?: string }>('/api/checkout', {
       method: 'POST',
-      body: { nick: nick.value.trim(), items: items.value.map((i) => ({ slug: i.slug, qty: i.qty })), method, phone: `+7${phone.value}` },
+      body: {
+        nick: nick.value.trim(), items: items.value.map((i) => ({ slug: i.slug, qty: i.qty })), method, phone: `+7${phone.value}`,
+        promo: promo.value?.code,
+      },
     })
     if (res.pay) {
+      // код уже занял место за этим заказом — в следующую корзину он сам не переносится
+      removePromo()
       close()
       await navigateTo(res.pay)
       isSubmitting.value = false
     }
   } catch (error) {
-    submitError.value = errorMessage(error)
+    // код перестал действовать между превью и оформлением: заказа и счёта нет, скидку снимаем — дальше покупатель
+    // сам решает: убрать код и платить полную цену или ввести другой
+    if ((error as { data?: { data?: { promo?: unknown } } })?.data?.data?.promo === true) {
+      promoPreview.value = null
+      promoError.value = errorMessage(error)
+      submitError.value = 'Скидка не применилась, счёт не выставлен. Уберите промокод, чтобы оплатить без скидки.'
+    } else {
+      submitError.value = errorMessage(error)
+    }
     isSubmitting.value = false
   }
 }
@@ -117,6 +188,7 @@ onMounted(() => document.addEventListener('keydown', onKeydown))
 onBeforeUnmount(() => {
   document.removeEventListener('keydown', onKeydown)
   document.body.classList.remove('locked')
+  clearTimeout(recheckTimer)
 })
 </script>
 
@@ -134,7 +206,7 @@ onBeforeUnmount(() => {
     <div class="modal">
       <div class="modal-head">
         <h2 id="cart-title">Корзина</h2>
-        <button ref="closeBtnRef" class="x" aria-label="Закрыть корзину" @click="close">✕</button>
+        <button ref="closeBtnRef" class="btn btn-sm x" aria-label="Закрыть корзину" @click="close">✕</button>
       </div>
 
       <div class="modal-body">
@@ -168,7 +240,6 @@ onBeforeUnmount(() => {
             spellcheck="false"
             placeholder="Например, Notch"
           >
-          <small>Покупка придёт на этот ник. Проверьте регистр — изменить после оплаты нельзя.</small>
         </div>
         <div class="pay-methods">
           <div class="pm kaspi on">
@@ -191,15 +262,46 @@ onBeforeUnmount(() => {
             >
           </div>
           <small v-if="phoneHint" class="phone-hint">{{ phoneHint }}</small>
-          <small>Номер телефона, к которому привязан Kaspi (не номер карты). Счёт придёт в приложение Kaspi. Сам номер мы не сохраняем.</small>
+        </div>
+        <div class="nick-field">
+          <label for="promo-code">Промокод</label>
+          <div class="promo-row">
+            <input
+              id="promo-code"
+              v-model="promoInput"
+              type="text"
+              autocomplete="off"
+              autocapitalize="characters"
+              spellcheck="false"
+              maxlength="40"
+              placeholder="Если есть"
+              :readonly="!!promo"
+              @input="onPromoInput"
+              @keydown.enter.prevent="applyPromo"
+            >
+            <button v-if="promo" type="button" class="btn btn-sm" @click="removePromo">Убрать</button>
+            <button
+              v-else
+              type="button"
+              class="btn btn-sm"
+              :disabled="!promoInput.trim() || !items.length || promoChecking"
+              @click="applyPromo"
+            >
+              {{ promoChecking ? 'Проверяем…' : 'Применить' }}
+            </button>
+          </div>
+          <small v-if="promoError" class="promo-error">{{ promoError }}</small>
         </div>
         <div class="totals">
           <div><span class="k">Позиций</span><span class="v">{{ count }}</span></div>
-          <div class="grand"><span class="k">К оплате</span><span class="v">{{ formatKzt(total) }}</span></div>
-          <div><span class="k">В рублях</span><span class="v">{{ approxRub(total, kztPerRub) }}</span></div>
+          <template v-if="promo">
+            <div><span class="k">Сумма</span><span class="v">{{ formatKzt(promo.subtotal) }}</span></div>
+            <div class="disc"><span class="k">Скидка ({{ promo.code }})</span><span class="v">−{{ formatKzt(promo.discount) }}</span></div>
+          </template>
+          <div class="grand"><span class="k">К оплате</span><span class="v">{{ formatKzt(payable) }}</span></div>
         </div>
         <p v-if="submitError" class="cart-error">{{ submitError }}</p>
-        <button class="pay" :disabled="!canSubmit" @click="submitOrder">
+        <button class="btn btn-gold btn-lg btn-block pay" :disabled="!canSubmit" @click="submitOrder">
           {{ payLabel }}
         </button>
         <p class="note">Нажимая кнопку, вы соглашаетесь с <NuxtLink to="/offer" @click="close">офертой</NuxtLink>.</p>

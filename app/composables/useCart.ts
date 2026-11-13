@@ -70,6 +70,35 @@ export function cartTotal(items: readonly CartItem[]): number {
   return items.reduce((sum, i) => sum + i.price * i.qty, 0)
 }
 
+/// Промокод (WEB-005). Превью — ответ сервера (/api/promocodes/validate) для конкретного состава корзины:
+/// сумма, скидка и итог считаются ТОЛЬКО сервером, здесь их лишь показывают. Оформление пересчитывает всё заново.
+export interface PromoPreview {
+  code: string
+  subtotal: number
+  discount: number
+  total: number
+  /// состав корзины, для которого посчитано превью (cartKey)
+  cartKey: string
+}
+
+/// Отпечаток состава корзины: slug и количество, без порядка строк. Изменился — превью скидки устарело.
+export function cartKey(items: readonly Pick<CartItem, 'slug' | 'qty'>[]): string {
+  return items.map((i) => `${i.slug}:${i.qty}`).sort().join(',')
+}
+
+/// Ввод кода: без пробелов (в том числе внутри — код диктуют голосом) и верхним регистром, как хранит сервер.
+export function normalizePromoInput(raw: string): string {
+  return raw.replace(/\s+/g, '').toUpperCase()
+}
+
+/// Превью, которое ещё можно показывать: посчитано для текущей корзины и того же кода, что в поле ввода.
+/// Иначе null — корзина или код изменились, скидку надо проверить заново.
+export function currentPromo(preview: PromoPreview | null, items: readonly Pick<CartItem, 'slug' | 'qty'>[], input: string): PromoPreview | null {
+  if (!preview || !items.length) return null
+  if (preview.cartKey !== cartKey(items) || preview.code !== normalizePromoInput(input)) return null
+  return preview
+}
+
 /// Общее состояние корзины на всё приложение (useState — SSR-safe, per-request на сервере,
 /// разделяемое между компонентами на клиенте). Ключи 'cart-*' устойчивы к HMR/повторным
 /// вызовам композабла из разных компонентов — Nuxt переиспользует один и тот же стейт.
@@ -77,9 +106,15 @@ export function useCart() {
   const items = useState<CartItem[]>('cart-items', () => [])
   const nick = useState<string>('cart-nick', () => '')
   const isOpen = useState<boolean>('cart-open', () => false)
+  // промокод не сохраняется в localStorage: превью действует только в этой сессии и для этой корзины
+  const promoInput = useState<string>('cart-promo-input', () => '')
+  const promoPreview = useState<PromoPreview | null>('cart-promo-preview', () => null)
 
   const count = computed(() => cartItemCount(items.value))
   const total = computed(() => cartTotal(items.value))
+  const promo = computed(() => currentPromo(promoPreview.value, items.value, promoInput.value))
+  /// к оплате с учётом подтверждённой сервером скидки (без промокода — сумма корзины)
+  const payable = computed(() => promo.value?.total ?? total.value)
 
   function add(item: Omit<CartItem, 'qty'>) {
     items.value = addCartItem(items.value, item)
@@ -97,5 +132,5 @@ export function useCart() {
     isOpen.value = false
   }
 
-  return { items, nick, isOpen, count, total, add, changeQty, remove, open, close }
+  return { items, nick, isOpen, count, total, promoInput, promoPreview, promo, payable, add, changeQty, remove, open, close }
 }

@@ -15,18 +15,17 @@
   display: flex;
   gap: 12px;
   align-items: flex-start;
-  padding: 14px 16px;
-  margin-bottom: 28px;
-  background: var(--surface-2);
+  padding: 12px 14px;
+  margin-bottom: 24px;
+  background: var(--bg);
   border: 1px solid var(--line-hi);
-  border-left: 3px solid var(--accent-hi);
-  border-radius: 10px;
+  border-left: 4px solid var(--accent);
 }
 .legal-notice .pico {
   width: 20px;
   height: 20px;
   flex-shrink: 0;
-  color: var(--accent-hi);
+  color: var(--accent);
   margin-top: 2px;
 }
 .legal-notice p {

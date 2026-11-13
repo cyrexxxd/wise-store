@@ -11,16 +11,8 @@ export default defineNuxtConfig({
   app: {
     head: {
       htmlAttrs: { lang: 'ru' },
-      // Единственный внешний хост, который допускает CSP артефактов/продакшена — Google
-      // Fonts, шрифты те же, что в дизайн-макете (Rubik/Onest/JetBrains Mono).
-      link: [
-        { rel: 'preconnect', href: 'https://fonts.googleapis.com' },
-        { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' },
-        {
-          rel: 'stylesheet',
-          href: 'https://fonts.googleapis.com/css2?family=Rubik:wght@500;600;700;800&family=Onest:wght@400;500;600&family=JetBrains+Mono:wght@400;500;700&display=swap',
-        },
-      ],
+      // Шрифты (Monocraft, Onest) лежат в public/fonts и подключаются @font-face из store.css —
+      // внешних хостов для шрифтов нет, CSP пускает только свой origin (WEB-004).
     },
   },
 
@@ -38,6 +30,10 @@ export default defineNuxtConfig({
   routeRules: {
     // раздел титулов переехал в каталог косметики
     '/titles': { redirect: { to: '/cosmetics?tab=title', statusCode: 301 } },
+    // админка промокодов (WEB-005): не индексируется, не кэшируется. Заголовки сливаются с '/**' ниже.
+    // Скрытый адрес — не защита: всё закрывает сессия в API (server/utils/promoAdminAuth.ts).
+    '/admin/**': { headers: { 'X-Robots-Tag': 'noindex, nofollow', 'Cache-Control': 'no-store' } },
+    '/api/admin/**': { headers: { 'X-Robots-Tag': 'noindex, nofollow', 'Cache-Control': 'no-store' } },
     '/**': {
       headers: {
         'X-Content-Type-Options': 'nosniff',
@@ -49,8 +45,8 @@ export default defineNuxtConfig({
           // 'unsafe-inline': Nuxt SSR встраивает данные страницы (window.__NUXT__) инлайновым
           // <script> с разным содержимым на каждой странице — без него гидратация падает.
           "script-src 'self' 'unsafe-inline'",
-          "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-          "font-src 'self' https://fonts.gstatic.com",
+          "style-src 'self' 'unsafe-inline'",
+          "font-src 'self'",
           "img-src 'self' data:",
           "connect-src 'self'",
           "frame-ancestors 'none'",
@@ -63,7 +59,7 @@ export default defineNuxtConfig({
 
   // Приватные ключи — только на сервере Nuxt, в клиентский бандл не попадают.
   // Задаются переменными окружения (см. .env.example): NUXT_ROBOKASSA_LOGIN/PASSWORD1/PASSWORD2/HASH/TEST,
-  // NUXT_PHONE_HASH_SECRET, NUXT_KASPIPOS_*, NUXT_DATABASE_URL, NUXT_DELIVERY_SERVER_TOKEN, NUXT_PUBLIC_SITE_URL,
+  // NUXT_PHONE_HASH_SECRET, NUXT_KASPIPOS_*, NUXT_DATABASE_URL, NUXT_DELIVERY_SERVER_TOKEN, NUXT_ADMIN_PASSWORD, NUXT_PUBLIC_SITE_URL,
   // NUXT_PUBLIC_KZT_PER_RUB.
   runtimeConfig: {
     robokassa: {
@@ -104,10 +100,11 @@ export default defineNuxtConfig({
     deliveryServerToken: '',
     // 1 — выдавать и тестовые (IsTest) заказы: ТОЛЬКО локальный стенд, на Render не задавать
     deliveryAllowTest: '',
+    // пароль админки промокодов /admin/promocodes (NUXT_ADMIN_PASSWORD). Пусто — админка выключена (API → 404).
+    // Смена пароля обнуляет все сессии админки. Секрет: только env Render
+    adminPassword: '',
     public: {
       siteUrl: 'https://wisepvp.net',
-      // Сколько тенге в рубле — только для подсказки «≈ N ₽» под ценой; платёж идёт в тенге.
-      kztPerRub: 5.3,
     },
   },
 })

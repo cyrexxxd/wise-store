@@ -1,33 +1,51 @@
 <script setup lang="ts">
-// Шапка сайта — общая для всех страниц; у каждого раздела свой цвет подчёркивания.
-// Входа по нику нет: покупка оформляется на ник, введённый в корзине, оплата — на стороне Robokassa.
+// Сайдбар (WEB-004, как store.pvphq.com): лого, карточка «Меню» с разделами и кнопка корзины.
+// Меньше 900px — верхняя панель: меню раскрывается кнопкой и закрывается при переходе на другую страницу.
+// Входа по нику нет: покупка оформляется на ник, введённый в корзине.
 import { useCart } from '~/composables/useCart'
 
 const route = useRoute()
 const links = [
-  { to: '/roles', title: 'Роли', tone: 'roles' },
-  { to: '/currency', title: 'Когти', tone: 'claws' },
-  { to: '/crates', title: 'Кейсы', tone: 'crates' },
-  { to: '/cosmetics', title: 'Косметика', tone: 'cosmetics' },
+  { to: '/roles', title: 'Роли', icon: 'crown_premium' },
+  { to: '/currency', title: 'Когти', icon: 'claws_4' },
+  { to: '/crates', title: 'Кейсы', icon: 'crate' },
+  { to: '/cosmetics', title: 'Косметика', icon: 'cosmetics' },
 ]
 const { count, open } = useCart()
+
+const menuOpen = ref(false)
+watch(() => route.path, () => { menuOpen.value = false })
 </script>
 
 <template>
-  <header class="top">
-    <div class="top-in">
-      <NuxtLink class="brand" to="/"><span class="cube" />WISE</NuxtLink>
-      <nav class="main">
-        <NuxtLink v-for="l in links" :key="l.to" :to="l.to" :class="[`tone-${l.tone}`, { on: route.path === l.to }]">{{ l.title }}</NuxtLink>
-        <a href="https://catiers.xyz" target="_blank" rel="noopener">Тирлист</a>
-      </nav>
-      <div class="top-right">
-        <IpChip />
-        <button class="cart-btn" @click="open">
-          <svg class="pico" style="width: 15px; height: 15px"><use href="#ic-cart" /></svg>Корзина
-          <span class="cnt">{{ count }}</span>
-        </button>
-      </div>
+  <aside class="side">
+    <div class="side-top">
+      <NuxtLink class="side-logo" to="/" aria-label="Wise Store — на главную">
+        <img src="/logo.svg" alt="" width="300" height="285">
+      </NuxtLink>
+      <button class="btn btn-sm side-toggle" :aria-expanded="menuOpen" aria-controls="side-menu" @click="menuOpen = !menuOpen">
+        <svg class="pico"><use href="#ic-menu" /></svg>Меню
+      </button>
+      <button class="btn btn-gold btn-sm cart-btn side-cart-sm" aria-label="Открыть корзину" @click="open">
+        <svg class="pico"><use href="#ic-cart" /></svg><span class="lb">Корзина</span>
+        <span class="cnt">{{ count }}</span>
+      </button>
     </div>
-  </header>
+
+    <nav id="side-menu" class="side-card" :class="{ open: menuOpen }" aria-label="Разделы магазина">
+      <h2 class="side-title">Меню</h2>
+      <ul class="side-nav">
+        <li v-for="l in links" :key="l.to">
+          <NuxtLink class="side-link" :class="{ on: route.path === l.to }" :to="l.to" @click="menuOpen = false">
+            <ItemIcon :icon="l.icon" :size="28" />{{ l.title }}
+          </NuxtLink>
+        </li>
+      </ul>
+    </nav>
+
+    <button class="btn btn-gold btn-block cart-btn side-cart" @click="open">
+      <svg class="pico"><use href="#ic-cart" /></svg>Корзина
+      <span class="cnt">{{ count }}</span>
+    </button>
+  </aside>
 </template>

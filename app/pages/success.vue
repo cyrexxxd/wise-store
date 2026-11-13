@@ -13,8 +13,8 @@ onMounted(() => {
 </script>
 
 <template>
-  <section>
-    <div class="sec-head">
+  <section class="stack">
+    <div class="page-card">
       <h1>Спасибо за покупку!</h1>
       <p>
         Оплата принята. Покупка придёт на указанный ник в течение пары минут. Если вы были не в сети,
@@ -26,6 +26,6 @@ onMounted(() => {
         и укажите ник и время оплаты.
       </p>
     </div>
-    <NuxtLink class="pay" to="/" style="display: inline-block; width: auto; padding: 15px 28px; text-decoration: none">Вернуться в магазин</NuxtLink>
+    <div><NuxtLink class="btn btn-gold btn-lg" to="/">Вернуться в магазин</NuxtLink></div>
   </section>
 </template>

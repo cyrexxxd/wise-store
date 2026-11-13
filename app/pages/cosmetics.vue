@@ -25,20 +25,19 @@ const items = computed(() => {
 </script>
 
 <template>
-  <section>
-    <BackLink />
-    <div class="sec-head tone-cosmetics">
+  <div class="stack">
+    <div class="page-card">
       <h1>Косметика</h1>
       <p>Внешний вид без игрового преимущества. С ролью CAT открыта вся, пока роль действует; из кейса или за Когти — навсегда.</p>
     </div>
 
-    <div class="cat-tabs" role="tablist">
-      <button v-for="s in SECTIONS" :key="s.key" role="tab" class="cat-tab" :class="[`tone-${s.tone}`, { on: tab === s.key }]" :aria-selected="tab === s.key" @click="tab = s.key">
+    <div class="tabs" role="tablist">
+      <button v-for="s in SECTIONS" :key="s.key" role="tab" class="btn btn-sm" :class="{ on: tab === s.key }" :aria-selected="tab === s.key" @click="tab = s.key">
         {{ s.title }} <i>{{ sections[s.key]?.length ?? 0 }}</i>
       </button>
     </div>
 
-    <div class="cat-bar" :class="`tone-${current.tone}`">
+    <div class="panel cat-bar">
       <p>{{ current.hint }}</p>
       <div class="rar-filter">
         <button :class="{ on: rarity === 'ALL' }" @click="rarity = 'ALL'">Все</button>
@@ -50,5 +49,5 @@ const items = computed(() => {
       <CosmeticCard v-for="i in items" :key="i.id" :type="tab" :item="i" />
       <p v-if="!items.length" class="grid-empty">Нет предметов этой редкости.</p>
     </div>
-  </section>
+  </div>
 </template>

@@ -15,6 +15,20 @@ describe('formatPaid', () => {
   it('marks test orders', () => {
     expect(formatPaid({ invId: 1, nick: 'a', items: [], amountKzt: 1, provider: 'robokassa', isTest: true })).toMatch(/Robokassa · ТЕСТ$/)
   })
+
+  it('shows the promo code and the discount next to the paid amount (WEB-005)', () => {
+    const text = formatPaid({
+      invId: 40, nick: 'Notch', amountKzt: 1439, provider: 'kaspipos', isTest: false, promoCode: 'SALE10', discountKzt: 160,
+      items: [{ slug: 'role-cat', qty: 1, name: 'Роль CAT', price: 1599, deliver: [] }],
+    })
+    expect(text).toBe('💰 **#40** · `Notch` · Роль CAT · **1 439 ₸** · 🏷️ `SALE10` −160 ₸ · Kaspi')
+  })
+
+  it('an order without a code looks exactly as before', () => {
+    const o = { invId: 2, nick: 'a', items: [], amountKzt: 500, provider: 'kaspipos', isTest: false }
+    expect(formatPaid({ ...o, promoCode: null, discountKzt: null })).toBe(formatPaid(o))
+    expect(formatPaid(o)).not.toMatch(/🏷️/)
+  })
 })
 
 describe('notifyDiscord', () => {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-// Копирование IP сервера по клику — перенос store.js 1:1, только вместо innerText-трюка
-// используется реактивное состояние copied.
+// Поле с IP сервера и кнопка «Скопировать IP» (блок «Как зайти на сервер»). Логика копирования —
+// перенос store.js 1:1, только вместо innerText-трюка используется реактивное состояние copied.
 const props = withDefaults(defineProps<{ ip?: string }>(), { ip: 'catiers.xyz' })
 
 const copied = ref(false)
@@ -50,9 +50,10 @@ onBeforeUnmount(() => clearTimeout(resetTimer))
 </script>
 
 <template>
-  <button class="ip-chip" title="Скопировать IP сервера" @click="copyIp">
-    <svg><use href="#ic-copy" /></svg>
-    <span class="lb">IP</span>
-    <span class="val">{{ copied ? 'Скопировано' : ip }}</span>
-  </button>
+  <div class="ip-field">
+    <span class="ip-val" aria-label="IP сервера">{{ ip }}</span>
+    <button class="btn" :class="{ 'btn-gold': copied }" title="Скопировать IP сервера" @click="copyIp">
+      <svg class="pico"><use :href="copied ? '#ic-check' : '#ic-copy'" /></svg>{{ copied ? 'Скопировано' : 'Скопировать IP' }}
+    </button>
+  </div>
 </template>
