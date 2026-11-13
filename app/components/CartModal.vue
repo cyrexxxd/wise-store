@@ -4,7 +4,7 @@
 // Выдачу делает плагин WiseDelivery. Оплата картой (Robokassa) на сервере осталась, но в корзине скрыта — магазин не активирован.
 // Промокод (WEB-005): скидку считает только сервер — превью через /api/promocodes/validate, при оформлении /api/checkout
 // пересчитывает всё заново. Код, который не прошёл проверку, оплату блокирует: по полной цене — только после «Убрать».
-import { cartKey, normalizePromoInput, useCart } from '~/composables/useCart'
+import { canIncreaseQty, cartKey, normalizePromoInput, soloConflict, useCart } from '~/composables/useCart'
 import { formatKzt } from '~/utils/formatPrice'
 
 const { items, nick, isOpen, count, promoInput, promoPreview, promo, payable, changeQty, remove, close } = useCart()
@@ -110,10 +110,13 @@ watch(() => cartKey(items.value), (key) => {
 })
 
 const nickOk = computed(() => nick.value.trim().length > 0)
+// разбан — только отдельным заказом (сервер проверит так же)
+const soloError = computed(() => soloConflict(items.value))
 const canSubmit = computed(() => items.value.length > 0 && nickOk.value && methodReady.value && phoneOk.value
-  && !promoPending.value && !promoChecking.value && !isSubmitting.value)
+  && !soloError.value && !promoPending.value && !promoChecking.value && !isSubmitting.value)
 const payLabel = computed(() => {
   if (isSubmitting.value) return 'Оформляем…'
+  if (soloError.value) return 'Уберите другие товары'
   if (!methodReady.value) return 'Оплата временно недоступна'
   if (!nickOk.value) return 'Укажите ник в игре'
   if (!phoneOk.value) return 'Укажите номер Kaspi'
@@ -221,7 +224,7 @@ onBeforeUnmount(() => {
             <span class="qty">
               <button aria-label="Меньше" @click="changeQty(item.slug, -1)">−</button>
               <span>{{ item.qty }}</span>
-              <button aria-label="Больше" @click="changeQty(item.slug, 1)">+</button>
+              <button aria-label="Больше" :disabled="!canIncreaseQty(item)" @click="changeQty(item.slug, 1)">+</button>
             </span>
             <span class="sum">{{ formatKzt(item.price * item.qty) }}</span>
             <button class="rm" aria-label="Убрать" @click="remove(item.slug)">✕</button>
@@ -243,7 +246,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="pay-methods">
           <div class="pm kaspi on">
-            <b><img class="pm-logo" src="/icons/kaspi.svg" alt="" width="20" height="20">Kaspi</b><span>счёт в приложении Kaspi</span>
+            <b><img class="pm-logo" src="/icons/kaspi.svg" alt="" width="20" height="20">Kaspi</b>
           </div>
         </div>
         <div class="nick-field">
@@ -300,6 +303,7 @@ onBeforeUnmount(() => {
           </template>
           <div class="grand"><span class="k">К оплате</span><span class="v">{{ formatKzt(payable) }}</span></div>
         </div>
+        <p v-if="soloError" class="cart-error">{{ soloError }}</p>
         <p v-if="submitError" class="cart-error">{{ submitError }}</p>
         <button class="btn btn-gold btn-lg btn-block pay" :disabled="!canSubmit" @click="submitOrder">
           {{ payLabel }}

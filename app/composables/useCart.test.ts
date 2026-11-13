@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   addCartItem,
+  canIncreaseQty,
   cartItemCount,
   cartKey,
   cartTotal,
@@ -9,6 +10,7 @@ import {
   normalizePromoInput,
   parseCartItems,
   removeCartItem,
+  soloConflict,
   type CartItem,
   type PromoPreview,
 } from './useCart'
@@ -144,5 +146,49 @@ describe('promo code in the cart (WEB-005)', () => {
     expect(currentPromo(preview, items, 'SALE20')).toBeNull()
     expect(currentPromo(preview, items, '')).toBeNull()
     expect(currentPromo(null, items, 'SALE10')).toBeNull()
+  })
+})
+
+describe('per-item quantity limit (unban: 1 per order)', () => {
+  const unban = { slug: 'unban', name: 'Разбан', price: 1200, icon: 'key_cosmetic', maxQty: 1 }
+
+  it('adding the unban twice keeps one', () => {
+    const once = addCartItem([], unban)
+    expect(addCartItem(once, unban)).toEqual([{ ...unban, qty: 1 }])
+  })
+
+  it('"+" does not go above the limit, "−" still removes the line', () => {
+    const items = addCartItem([], unban)
+    expect(changeCartItemQty(items, 'unban', 1)).toEqual([{ ...unban, qty: 1 }])
+    expect(canIncreaseQty(items[0]!)).toBe(false)
+    expect(changeCartItemQty(items, 'unban', -1)).toEqual([])
+  })
+
+  it('items without a limit behave as before', () => {
+    const claws = { slug: 'claws-100', name: '100 Когтей', price: 500, icon: 'claws_1' }
+    const items = addCartItem(addCartItem([], claws), claws)
+    expect(items[0]!.qty).toBe(2)
+    expect(canIncreaseQty(items[0]!)).toBe(true)
+  })
+
+  it('a saved cart with a too large quantity is capped on restore', () => {
+    expect(parseCartItems(JSON.stringify([{ ...unban, qty: 3 }]))).toEqual([{ ...unban, qty: 1 }])
+    expect(parseCartItems(JSON.stringify([{ ...unban, qty: 1, maxQty: 'x' }]))).toEqual([])
+  })
+})
+
+describe('unban is a separate order', () => {
+  const unban = { slug: 'unban', name: 'Разбан', price: 1200, icon: 'key_cosmetic', maxQty: 1, solo: true }
+  const claws = { slug: 'claws-100', name: '100 Когтей', price: 500, icon: 'claws_1' }
+
+  it('warns with the same text as the server when other products are in the cart', () => {
+    expect(soloConflict(addCartItem([], unban))).toBeNull()
+    expect(soloConflict(addCartItem(addCartItem([], unban), claws))).toBe('Разбан оформляется отдельным заказом — уберите другие товары из корзины.')
+    expect(soloConflict(addCartItem(addCartItem([], claws), claws))).toBeNull()
+  })
+
+  it('keeps the solo flag through localStorage', () => {
+    const items = addCartItem([], unban)
+    expect(parseCartItems(JSON.stringify(items))).toEqual(items)
   })
 })

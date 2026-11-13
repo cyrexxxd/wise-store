@@ -6,7 +6,9 @@
 /// promo — строка кода (WEB-005): скидку, сумму и лимит сервер считает сам, в одной транзакции с заказом.
 /// Код не подошёл (истёк, исчерпан, не к этим товарам) — 409 { message, promo: true }, заказа и счёта нет:
 /// по полной цене молча не выставляем — покупатель убирает код в корзине и оформляет заново.
-import { validateCheckout } from '../utils/catalog'
+/// Разбан — только на забаненный ник: по списку банов от CATDeviceProxy в памяти (banList.ts), до заказа и счёта.
+import { nickBanState } from '../utils/banList'
+import { needsBanCheck, validateCheckout } from '../utils/catalog'
 import { createRemoteInvoice, invoiceDescription, KaspiPosError, kaspiUserMessage } from '../utils/kaspipos'
 import { createOrder, createOrderWithPromo, kaspiInvoicesToday, openKaspiInvoicesForPhone, setProviderRef, setProviderStatus, type Db, type Provider } from '../utils/orders'
 import { normalizeKzPhone, phoneHash } from '../utils/phone'
@@ -33,6 +35,13 @@ export default defineEventHandler(async (event) => {
   }
   const checked = validateCheckout(body?.nick, body?.items)
   if (!checked.ok) throw createError({ statusCode: 400, data: { message: checked.message } })
+  if (needsBanCheck(checked.lines)) {
+    const ban = nickBanState(checked.nick)
+    if (ban === 'unknown') {
+      throw createError({ statusCode: 503, data: { message: 'Проверка банов временно недоступна, попробуйте через пару минут.' } })
+    }
+    if (ban === 'not_banned') throw createError({ statusCode: 400, data: { message: 'Этот ник не забанен — разбан не нужен.' } })
+  }
   const phone = method === 'kaspi' ? normalizeKzPhone(body?.phone) : null
   if (method === 'kaspi' && !phone) {
     throw createError({ statusCode: 400, data: { message: 'Укажите номер Kaspi в формате 8 7XX XXX XX XX.' } })

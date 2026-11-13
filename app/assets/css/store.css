@@ -548,6 +548,7 @@
   .qty { display: flex; align-items: center; border: 1px solid var(--line-hi); }
   .qty button { width: 26px; height: 26px; background: var(--surface-2); border: 0; color: var(--ink); font-size: .92rem; cursor: pointer; }
   .qty button:hover { background: #2A2A2F; }
+  .qty button:disabled { opacity: .35; cursor: not-allowed; background: var(--surface-2); }
   .qty span { min-width: 24px; text-align: center; font-family: var(--f-pixel); font-synthesis: none; font-size: .8rem; color: var(--ink); }
   .line .sum { min-width: 70px; text-align: right; font-family: var(--f-pixel); font-synthesis: none; font-size: .84rem; color: var(--accent); }
   .rm { padding: 4px; background: none; border: 0; color: var(--muted); font-size: .95rem; cursor: pointer; }
@@ -560,7 +561,6 @@
   .pay-methods { margin: 0; }
   .pm { padding: 8px 12px; background: var(--surface); border: 1px solid var(--line); color: var(--ink); }
   .pm b { display: flex; align-items: center; gap: 8px; font-family: var(--f-pixel); font-weight: 400; font-synthesis: none; font-size: .86rem; }
-  .pm span { font-size: .76rem; color: var(--muted); }
   .pm.kaspi.on { border: var(--gs) solid var(--kaspi); }
   .pm-logo { width: 20px; height: 20px; flex: none; }
   .pay-logo { width: 16px; height: 16px; margin: 0 4px 0 2px; vertical-align: -3px; }

@@ -22,11 +22,16 @@ export interface PublicProduct {
   badge?: string
   amount?: number
   bonus?: number
+  /** Не больше стольких штук в заказе (разбан — 1). */
+  maxQty?: number
+  /** Только отдельным заказом (разбан). */
+  solo?: boolean
 }
 
 export const PRODUCT_TYPE = {
   Rank: 'rank',
   Currency: 'currency',
+  Unban: 'unban',
 } as const
 
 export function sortByOrder<T extends { sortOrder: number }>(list: readonly T[]): T[] {

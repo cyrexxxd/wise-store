@@ -7,8 +7,12 @@
 /// Игрок не в сети — плагин не подтверждает, строка через CLAIM_TIMEOUT возвращается в pending.
 /// Тестовый заказ (Robokassa IsTest) выдачу НЕ получает — иначе тестовая «оплата» раздавала бы товар даром;
 /// исключение — явный allowTestDelivery (только локальный стенд).
-import { deliveryCommands, type CheckoutLine } from './catalog'
+///
+/// У строки выдачи есть адресат (target): game — плагин WiseDelivery на CAT, proxy — CATDeviceProxy на
+/// Velocity-прокси (разбан). Каждый плагин видит и подтверждает только свои строки.
+import { deliveryCommands, type CheckoutLine, type DeliveryTarget } from './catalog'
 import { notifyAlert } from './discord'
+import { markProxyOpen } from './unbanQueue'
 import { checkPromo, releasePromoUse, reservePromoUse, settlePromoUse } from './promoReservations'
 import { sameAmount } from './robokassa'
 
@@ -55,6 +59,8 @@ CREATE TABLE IF NOT EXISTS deliveries (
   UNIQUE (inv_id, line_no)
 );
 CREATE INDEX IF NOT EXISTS deliveries_queue ON deliveries (status, lower(nick), inv_id, line_no);
+ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS target TEXT NOT NULL DEFAULT 'game';
+CREATE INDEX IF NOT EXISTS deliveries_proxy_open ON deliveries (inv_id, line_no) WHERE target = 'proxy' AND status IN ('pending', 'claimed');
 CREATE TABLE IF NOT EXISTS promo_codes (
   id           INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   code         TEXT NOT NULL UNIQUE CHECK (code ~ '^[A-Z0-9_-]{3,32}$'),
@@ -282,6 +288,7 @@ export type PaidResult = 'paid' | 'paid_test' | 'already_paid' | 'unknown_order'
 export async function markPaid(db: Db, invId: number, outSum: string, raw: Record<string, unknown>,
   opts: { allowTestDelivery?: boolean; provider?: Provider; forceTest?: boolean; isTest?: boolean } = {}): Promise<PaidResult> {
   let latePromo = false
+  let proxyLines = false
   const result = await db.tx<PaidResult>(async (q) => {
     const rows = await q.query<{ nick: string; items: unknown; amount_kzt: string; status: string; is_test: boolean; provider: string }>(
       'SELECT nick, items, amount_kzt, status, is_test, provider FROM orders WHERE inv_id = $1 FOR UPDATE',
@@ -303,12 +310,16 @@ export async function markPaid(db: Db, invId: number, outSum: string, raw: Recor
     const lines = (typeof order.items === 'string' ? JSON.parse(order.items) : order.items) as CheckoutLine[]
     for (const cmd of deliveryCommands(lines)) {
       await q.query(
-        'INSERT INTO deliveries (inv_id, line_no, nick, command) VALUES ($1, $2, $3, $4) ON CONFLICT (inv_id, line_no) DO NOTHING',
-        [invId, cmd.lineNo, order.nick, cmd.template],
+        'INSERT INTO deliveries (inv_id, line_no, nick, command, target) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (inv_id, line_no) DO NOTHING',
+        [invId, cmd.lineNo, order.nick, cmd.template, cmd.target],
       )
+      if (cmd.target === 'proxy') proxyLines = true
     }
     return 'paid'
   })
+  // строки для прокси видны другим соединениям только после коммита — флаг опроса ставится после него
+  // (иначе опрос мог бы не увидеть строку, решить «очередь пуста» и перестать ходить в базу)
+  if (result === 'paid' && proxyLines) markProxyOpen()
   // тревога — после коммита: оплата уже записана, уведомление её не задерживает
   if (latePromo) {
     console.error(`[promo] заказ ${invId} оплачен после освобождения резерва промокода — лимит кода мог быть превышен, сверить вручную`)
@@ -333,13 +344,13 @@ export async function claimPending(db: Db, limit: number, online: readonly strin
   return db.tx(async (q) => {
     await q.query(
       `UPDATE deliveries SET status = 'pending', claimed_at = NULL
-        WHERE status = 'claimed' AND claimed_at < now() - make_interval(secs => $1)`,
+        WHERE target = 'game' AND status = 'claimed' AND claimed_at < now() - make_interval(secs => $1)`,
       [CLAIM_TIMEOUT_SECONDS],
     )
     return q.query<PendingDelivery>(
       `WITH picked AS (
          SELECT id FROM deliveries
-          WHERE status = 'pending' AND lower(nick) = ANY($2::text[])
+          WHERE status = 'pending' AND target = 'game' AND lower(nick) = ANY($2::text[])
           ORDER BY inv_id, line_no LIMIT $1 FOR UPDATE SKIP LOCKED
        ), claimed AS (
          UPDATE deliveries d SET status = 'claimed', claimed_at = now(), attempts = d.attempts + 1
@@ -352,19 +363,121 @@ export async function claimPending(db: Db, limit: number, online: readonly strin
   })
 }
 
-/// Подтверждение плагина. Повторное подтверждение того же исхода безопасно; уже done не меняется.
-/// false — строки нет (неверный id).
+export interface ConfirmedRow {
+  invId: number
+  nick: string
+  /// статус строки до этого подтверждения и после него
+  prevStatus: string
+  status: string
+}
+
+/// Подтверждение плагина. Повторное подтверждение того же исхода безопасно; уже done не меняется;
+/// у уже failed строки повторная неудача сохраняет первую причину (refunded, stuck).
+/// Строка чужого адресата (target) не трогается — для этого плагина её нет. null — строки нет (неверный id).
+/// FOR UPDATE: два одновременных подтверждения одной строки идут по очереди — второе видит статус после первого.
+async function confirmRow(db: Db, id: string, success: boolean, error: string | null, target: DeliveryTarget): Promise<ConfirmedRow | null> {
+  return db.tx(async (q) => {
+    const prev = await q.query<{ status: string; error: string | null }>(
+      'SELECT status, error FROM deliveries WHERE id = $1::uuid AND target = $2 FOR UPDATE', [id, target])
+    if (!prev[0]) return null
+    // строку отменили возвратом, пока плагин её выдавал: товар в игре уже есть — фиксируем это, а не прячем
+    const afterRefund = prev[0].status === 'failed' && prev[0].error === 'refunded'
+    const rows = await q.query<{ inv_id: number; nick: string; status: string }>(
+      `UPDATE deliveries d SET status = CASE WHEN d.status = 'done' THEN 'done' WHEN $2 THEN 'done' ELSE 'failed' END,
+              confirmed_at = COALESCE(d.confirmed_at, now()),
+              error = CASE WHEN $2 AND $4 THEN 'delivered after refund' WHEN $2 THEN d.error
+                           WHEN d.status = 'failed' THEN d.error ELSE $3 END
+        WHERE d.id = $1::uuid RETURNING d.inv_id, d.nick, d.status`,
+      [id, success, error?.slice(0, 500) ?? null, afterRefund],
+    )
+    const r = rows[0]!
+    if (success && afterRefund) console.error(`[delivery] заказ ${r.inv_id}: строка выдана ПОСЛЕ возврата денег — снять вручную`)
+    return { invId: Number(r.inv_id), nick: r.nick, prevStatus: prev[0].status, status: r.status }
+  })
+}
+
+/// Подтверждение WiseDelivery (только строки game). false — строки нет (неверный id).
 export async function confirmDelivery(db: Db, id: string, success: boolean, error: string | null): Promise<boolean> {
-  // строку отменили возвратом, пока плагин её выдавал: товар в игре уже есть — фиксируем это, а не прячем
-  const rows = await db.query<{ id: string; inv_id: number; after_refund: boolean }>(
-    `WITH prev AS (SELECT id, (status = 'failed' AND error = 'refunded') AS after_refund FROM deliveries WHERE id = $1::uuid)
-     UPDATE deliveries d SET status = CASE WHEN d.status = 'done' THEN 'done' WHEN $2 THEN 'done' ELSE 'failed' END,
-            confirmed_at = COALESCE(d.confirmed_at, now()),
-            error = CASE WHEN $2 AND prev.after_refund THEN 'delivered after refund' WHEN $2 THEN d.error ELSE $3 END
-       FROM prev WHERE d.id = prev.id RETURNING d.id::text AS id, d.inv_id, prev.after_refund`,
-    [id, success, error?.slice(0, 500) ?? null],
-  )
-  if (success && rows[0]?.after_refund) console.error(`[delivery] заказ ${rows[0].inv_id}: строка выдана ПОСЛЕ возврата денег — снять вручную`)
+  return (await confirmRow(db, id, success, error, 'game')) !== null
+}
+
+/// Ошибка прокси «активного бана нет»: разбан не нужен, деньги вернуть (решение владельца).
+export const UNBAN_NOT_BANNED = 'not banned'
+/// Строку разбана выдавали UNBAN_MAX_ATTEMPTS раз, а подтверждения так и нет — дальше не выдаём (иначе вечный круг
+/// claim → таймаут → claim будил бы Neon каждые 15 с), владелец проверяет вручную.
+export const UNBAN_STUCK = 'stuck'
+export const UNBAN_MAX_ATTEMPTS = 20
+
+/// Текст тревоги о невыданном разбане. Ник проверен NICK_RE при оформлении — в тексте он безопасен.
+export function unbanFailedAlert(invId: number, nick: string, error: string | null): string {
+  if (error === UNBAN_STUCK) return `Разбан завис, заказ №${invId} (ник ${nick}) — проверить вручную`
+  if (error === UNBAN_NOT_BANNED) return `Разбан не выдан — вернуть деньги, заказ №${invId} (ник ${nick}): активного бана нет`
+  return `Разбан не выдан, заказ №${invId} (ник ${nick}): ${error ?? 'без причины'} — проверить вручную`
+}
+
+/// Подтверждение CATDeviceProxy (только строки proxy). Неудача — тревога владельцу ОДИН раз: только при переходе
+/// строки в failed (повтор того же confirm строку не меняет и тревогу не дублирует). Строку, уже отменённую
+/// возвратом (failed/refunded), тревога не касается — деньги уже вернули. false — строки нет.
+export async function confirmProxyDelivery(db: Db, id: string, success: boolean, error: string | null): Promise<boolean> {
+  const r = await confirmRow(db, id, success, error, 'proxy')
+  if (!r) return false
+  if (!success && r.status === 'failed' && r.prevStatus !== 'failed') {
+    console.error(`[unban] заказ ${r.invId} (${r.nick}): разбан не выдан — ${error ?? 'без причины'}`)
+    notifyAlert(unbanFailedAlert(r.invId, r.nick, error))
+  }
+  return true
+}
+
+export interface PendingUnban {
+  id: string
+  nick: string
+}
+
+/// Партия разбанов для CATDeviceProxy: как claimPending (возврат зависших claimed, SKIP LOCKED), но только
+/// строки proxy и без фильтра «в сети» — забаненный в сети быть не может. open — остались ли открытые строки
+/// proxy (выданные сейчас, ждущие подтверждения claimed или занятые чужим опросом pending): нет — опрос может
+/// перестать ходить в базу (unbanQueue.ts). Строки, выданные UNBAN_MAX_ATTEMPTS раз без подтверждения, закрываются
+/// failed/stuck — с одной тревогой (переход pending → failed бывает у строки один раз).
+export async function claimProxyPending(db: Db, limit: number): Promise<{ rows: PendingUnban[]; open: boolean }> {
+  let stuck: Array<{ inv_id: number; nick: string }> = []
+  const result = await db.tx(async (q) => {
+    await q.query(
+      `UPDATE deliveries SET status = 'pending', claimed_at = NULL
+        WHERE target = 'proxy' AND status = 'claimed' AND claimed_at < now() - make_interval(secs => $1)`,
+      [CLAIM_TIMEOUT_SECONDS],
+    )
+    stuck = await q.query<{ inv_id: number; nick: string }>(
+      `UPDATE deliveries SET status = 'failed', error = $2, confirmed_at = now()
+        WHERE target = 'proxy' AND status = 'pending' AND attempts >= $1 RETURNING inv_id, nick`,
+      [UNBAN_MAX_ATTEMPTS, UNBAN_STUCK],
+    )
+    const rows = await q.query<PendingUnban>(
+      `WITH picked AS (
+         SELECT id FROM deliveries
+          WHERE target = 'proxy' AND status = 'pending'
+          ORDER BY inv_id, line_no LIMIT $1 FOR UPDATE SKIP LOCKED
+       ), claimed AS (
+         UPDATE deliveries d SET status = 'claimed', claimed_at = now(), attempts = d.attempts + 1
+           FROM picked WHERE d.id = picked.id
+         RETURNING d.id, d.nick, d.inv_id, d.line_no
+       )
+       SELECT id::text AS id, nick FROM claimed ORDER BY inv_id, line_no`,
+      [Math.max(1, Math.min(limit, 50))],
+    )
+    if (rows.length) return { rows, open: true }
+    return { rows, open: await hasOpenProxyRows(q) }
+  })
+  // тревоги — после коммита
+  for (const s of stuck) {
+    console.error(`[unban] заказ ${s.inv_id} (${s.nick}): разбан выдан ${UNBAN_MAX_ATTEMPTS} раз без подтверждения — stuck`)
+    notifyAlert(unbanFailedAlert(Number(s.inv_id), s.nick, UNBAN_STUCK))
+  }
+  return result
+}
+
+/// Есть ли открытые (pending/claimed) строки разбана — для опроса и 5-минутной страховки флага (kaspipos-sync).
+export async function hasOpenProxyRows(db: Db): Promise<boolean> {
+  const rows = await db.query(`SELECT 1 FROM deliveries WHERE target = 'proxy' AND status IN ('pending', 'claimed') LIMIT 1`)
   return rows.length > 0
 }
 

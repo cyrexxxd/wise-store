@@ -6,13 +6,17 @@
 /// (точный ник игрока в сети), {delivery} — тоже плагин: UUID строки выдачи. «wise-{delivery}» — ref для
 /// CATCosmetics: уникален навсегда (не зависит от счётчика заказов), повтор «claws deliver» отбрасывается.
 /// Роли — LuckPerms addtemp с накоплением срока.
+///
+/// Разбан выдаёт не WiseDelivery (забаненный на CAT не зайдёт), а CATDeviceProxy на Velocity-прокси, где живёт
+/// LiteBans: строка выдачи с target 'proxy'. Шаблон «unban {nick}» для прокси — только маркер: какие команды
+/// LiteBans выполнить (unban, unbanip), решает плагин по активным банам ника.
 
 /// Контракт витрины — тот же, что PublicProduct в app/composables/useCatalogApi.ts.
 export interface StoreProduct {
   slug: string
   name: string
   description: string
-  type: 'rank' | 'currency'
+  type: 'rank' | 'currency' | 'unban'
   /** Цена в тенге (целое). */
   price: number
   currency: 'KZT'
@@ -26,11 +30,20 @@ export interface StoreProduct {
   /** Когти: сколько всего и сколько из них бонус. */
   amount?: number
   bonus?: number
+  /** Не больше стольких штук в одном заказе (по умолчанию MAX_QTY). */
+  maxQty?: number
+  /** Только отдельным заказом — без других товаров в корзине (разбан). */
+  solo?: boolean
 }
+
+/// Кто выдаёт строку: game — WiseDelivery на CAT (игрок в сети), proxy — CATDeviceProxy на прокси (разбан).
+export type DeliveryTarget = 'game' | 'proxy'
 
 export interface CatalogEntry extends StoreProduct {
   /** Шаблоны команд выдачи; {nick} и {delivery} подставляет плагин. */
   deliver: string[]
+  /** Кто выдаёт; по умолчанию game. */
+  target?: DeliveryTarget
 }
 
 const ROLE_DAYS = 30
@@ -84,11 +97,27 @@ export const CATALOG: readonly CatalogEntry[] = [
   claws('claws-250', 250, 0, 1250, 11, 'claws_2'),
   claws('claws-500', 500, 0, 2500, 12, 'claws_3'),
   claws('claws-1100', 1100, 100, 5000, 13, 'claws_4', 'Выгоднее всего'),
+  {
+    slug: 'unban',
+    name: 'Разбан',
+    description: 'Снимает все активные баны ника на сервере, включая IP-бан. Выдаётся автоматически примерно за минуту после оплаты. Купить можно только на забаненный ник.',
+    type: 'unban',
+    price: 1200,
+    currency: 'KZT',
+    sortOrder: 20,
+    // ключ — «открыть доступ»; отдельной иконки разбана нет
+    icon: 'key_cosmetic',
+    tone: 'unban',
+    maxQty: 1,
+    solo: true,
+    target: 'proxy',
+    deliver: ['unban {nick}'],
+  },
 ]
 
-/// Наружу — без шаблонов выдачи: покупателю они не нужны.
+/// Наружу — без шаблонов выдачи и адресата: покупателю они не нужны.
 export function publicProducts(type?: string): StoreProduct[] {
-  return CATALOG.filter((p) => !type || p.type === type).map(({ deliver: _deliver, ...pub }) => pub)
+  return CATALOG.filter((p) => !type || p.type === type).map(({ deliver: _deliver, target: _target, ...pub }) => pub)
 }
 
 export function findProduct(slug: string): CatalogEntry | undefined {
@@ -106,6 +135,8 @@ export interface CheckoutLine {
   price: number
   /** Шаблоны выдачи на момент заказа: товар могут убрать из каталога до оплаты. */
   deliver: string[]
+  /** Кто выдаёт (снимок). В заказах до разбана поля нет — это game. */
+  target?: DeliveryTarget
 }
 
 export type CheckoutValidation =
@@ -133,11 +164,20 @@ export function validateCheckout(nick: unknown, items: unknown): CheckoutValidat
     }
     const merged = (qtyBySlug.get(slug) ?? 0) + qty
     if (merged > MAX_QTY) return { ok: false, message: 'Неверное количество товара.' }
+    const limit = findProduct(slug)!.maxQty
+    // повтор строки в корзине складывается: два «Разбана» отдельными строками — тоже больше лимита
+    if (limit !== undefined && merged > limit) {
+      return { ok: false, message: `«${findProduct(slug)!.name}» — не больше ${limit} шт. в заказе.` }
+    }
     qtyBySlug.set(slug, merged)
   }
-  const lines = [...qtyBySlug].map(([slug, qty]) => {
+  const solo = [...qtyBySlug.keys()].map((s) => findProduct(s)!).find((p) => p.solo)
+  if (solo && qtyBySlug.size > 1) {
+    return { ok: false, message: `${solo.name} оформляется отдельным заказом — уберите другие товары из корзины.` }
+  }
+  const lines = [...qtyBySlug].map(([slug, qty]): CheckoutLine => {
     const p = findProduct(slug)!
-    return { slug, qty, name: p.name, price: p.price, deliver: [...p.deliver] }
+    return { slug, qty, name: p.name, price: p.price, deliver: [...p.deliver], target: p.target ?? 'game' }
   })
   const total = lines.reduce((sum, l) => sum + l.price * l.qty, 0)
   return { ok: true, nick: cleanNick, lines, total }
@@ -146,18 +186,26 @@ export function validateCheckout(nick: unknown, items: unknown): CheckoutValidat
 /// Команды выдачи оплаченного заказа: по строке на каждую единицу товара (две роли — два срока,
 /// два пакета Когтей — два зачисления, у каждой строки свой UUID → свой ref). lineNo уникален в заказе.
 /// Шаблоны — из самого заказа (снимок при оформлении); у старых заказов без снимка — из каталога.
-export function deliveryCommands(lines: readonly Pick<CheckoutLine, 'slug' | 'qty' | 'deliver'>[]): Array<{ lineNo: number; template: string }> {
-  const out: Array<{ lineNo: number; template: string }> = []
+/// target — тоже из снимка; в старых заказах его нет, и все они — game (разбана тогда не было).
+export function deliveryCommands(lines: readonly Pick<CheckoutLine, 'slug' | 'qty' | 'deliver' | 'target'>[]): Array<{ lineNo: number; template: string; target: DeliveryTarget }> {
+  const out: Array<{ lineNo: number; template: string; target: DeliveryTarget }> = []
   let lineNo = 0
   for (const line of lines) {
-    const templates = line.deliver ?? findProduct(line.slug)?.deliver
+    const snapshot = line.deliver !== undefined && line.deliver !== null
+    const templates = snapshot ? line.deliver : findProduct(line.slug)?.deliver
     if (!templates?.length) throw new Error(`товар ${line.slug} без команд выдачи`)
+    const target: DeliveryTarget = line.target === 'proxy' || (!snapshot && findProduct(line.slug)?.target === 'proxy') ? 'proxy' : 'game'
     for (let unit = 0; unit < line.qty; unit++) {
       for (const template of templates) {
         lineNo++
-        out.push({ lineNo, template })
+        out.push({ lineNo, template, target })
       }
     }
   }
   return out
+}
+
+/// Корзина с разбаном: оформление проверяет, что ник забанен (server/utils/banList.ts).
+export function needsBanCheck(lines: readonly Pick<CheckoutLine, 'slug'>[]): boolean {
+  return lines.some((l) => findProduct(l.slug)?.type === 'unban')
 }

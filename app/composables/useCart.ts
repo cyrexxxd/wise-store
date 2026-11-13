@@ -11,6 +11,10 @@ export interface CartItem {
   price: number
   icon: string
   qty: number
+  /// не больше стольких штук (разбан — 1); нет — без ограничения на витрине (сервер всё равно проверит)
+  maxQty?: number
+  /// только отдельным заказом (разбан): вместе с другими товарами оформить нельзя
+  solo?: boolean
 }
 
 // v2: цены в тенге и свои slug товаров (v1 — рубли и id EasyDonate, такие корзины не восстанавливаем)
@@ -26,8 +30,15 @@ function isCartItem(value: unknown): value is CartItem {
     typeof v.price === 'number' &&
     typeof v.icon === 'string' &&
     typeof v.qty === 'number' &&
-    v.qty > 0
+    v.qty > 0 &&
+    (v.maxQty === undefined || (typeof v.maxQty === 'number' && v.maxQty > 0)) &&
+    (v.solo === undefined || typeof v.solo === 'boolean')
   )
+}
+
+/// Количество в пределах лимита строки.
+function capQty(item: Pick<CartItem, 'maxQty'>, qty: number): number {
+  return item.maxQty === undefined ? qty : Math.min(qty, item.maxQty)
 }
 
 /// Разбор значения из localStorage. Испорченный/чужой JSON не должен ронять страницу —
@@ -36,18 +47,18 @@ export function parseCartItems(raw: string | null): CartItem[] {
   if (!raw) return []
   try {
     const parsed: unknown = JSON.parse(raw)
-    return Array.isArray(parsed) ? parsed.filter(isCartItem) : []
+    return Array.isArray(parsed) ? parsed.filter(isCartItem).map((i) => ({ ...i, qty: capQty(i, i.qty) })) : []
   } catch {
     return []
   }
 }
 
-/// Добавление товара: если slug уже в корзине — увеличиваем qty, иначе добавляем новую строку.
+/// Добавление товара: если slug уже в корзине — увеличиваем qty (не выше maxQty), иначе добавляем новую строку.
 /// Возвращает новый массив (иммутабельно), не трогает items.
 export function addCartItem(items: readonly CartItem[], item: Omit<CartItem, 'qty'>): CartItem[] {
   const existing = items.find((i) => i.slug === item.slug)
   if (existing) {
-    return items.map((i) => (i.slug === item.slug ? { ...i, qty: i.qty + 1 } : i))
+    return items.map((i) => (i.slug === item.slug ? { ...i, maxQty: item.maxQty, solo: item.solo, qty: capQty(item, i.qty + 1) } : i))
   }
   return [...items, { ...item, qty: 1 }]
 }
@@ -55,7 +66,19 @@ export function addCartItem(items: readonly CartItem[], item: Omit<CartItem, 'qt
 /// +/- в модалке корзины. qty <= 0 после изменения — строка убирается целиком, как в
 /// оригинальном store.js (`if (items[i].qty < 1) items.splice(i, 1)`).
 export function changeCartItemQty(items: readonly CartItem[], slug: string, delta: number): CartItem[] {
-  return items.map((i) => (i.slug === slug ? { ...i, qty: i.qty + delta } : i)).filter((i) => i.qty > 0)
+  return items.map((i) => (i.slug === slug ? { ...i, qty: capQty(i, i.qty + delta) } : i)).filter((i) => i.qty > 0)
+}
+
+/// Товар «только отдельным заказом» лежит в корзине вместе с другими — текст для покупателя (тот же, что вернёт
+/// сервер); null — конфликта нет.
+export function soloConflict(items: readonly Pick<CartItem, 'name' | 'solo'>[]): string | null {
+  const solo = items.find((i) => i.solo)
+  return solo && items.length > 1 ? `${solo.name} оформляется отдельным заказом — уберите другие товары из корзины.` : null
+}
+
+/// Можно ли ещё прибавить штуку (кнопка «+» в корзине).
+export function canIncreaseQty(item: Pick<CartItem, 'qty' | 'maxQty'>): boolean {
+  return item.maxQty === undefined || item.qty < item.maxQty
 }
 
 export function removeCartItem(items: readonly CartItem[], slug: string): CartItem[] {

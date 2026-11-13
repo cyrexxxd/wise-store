@@ -6,10 +6,14 @@
 /// Раз в 5 минут (и без Kaspi — нужна только база) освобождаются резервы промокодов с истёкшим сроком (WEB-005):
 /// lost-счёт не нашёлся за 25 ч, неоплаченная Robokassa. Лимит кода от этого не зависит (оформление само не считает
 /// просроченные резервы и чистит их по своему коду), очистка приводит статусы в порядок для админки.
+/// На том же 5-минутном тике (база в нём опрашивается всегда) — страховка очереди разбанов: флаг «очередь пуста»
+/// живёт в памяти процесса и при перекрытии старого и нового процесса на Render мог остаться false при висящей
+/// строке proxy. Запрос делается, только если флаг сейчас false, — новых пробуждений Neon он не добавляет.
 import { checkSession, getRemoteInvoice, KaspiPosError } from '../utils/kaspipos'
 import { applyKaspiPosInvoice, syncKaspiPosOrder } from '../utils/kaspiposSync'
-import { kaspiOrdersToSync, kaspiposPaidUndelivered } from '../utils/orders'
+import { hasOpenProxyRows, kaspiOrdersToSync, kaspiposPaidUndelivered } from '../utils/orders'
 import { releaseExpiredPromoHolds } from '../utils/promoReservations'
+import { markProxyOpen, proxyQueueMaybeOpen } from '../utils/unbanQueue'
 
 const TICK_MS = 30_000
 const OLD_EVERY_TICKS = 10
@@ -37,6 +41,16 @@ export default defineNitroPlugin(() => {
           if (released) console.info(`[promo] освобождено просроченных резервов промокодов: ${released}`)
         } catch (error) {
           console.warn('[promo] очистка резервов не удалась', error instanceof Error ? error.message : error)
+        }
+        if (!proxyQueueMaybeOpen()) {
+          try {
+            if (await hasOpenProxyRows(db)) {
+              console.warn('[unban] найдены открытые разбаны при закрытом флаге очереди — открываю')
+              markProxyOpen()
+            }
+          } catch (error) {
+            console.warn('[unban] проверка очереди разбанов не удалась', error instanceof Error ? error.message : error)
+          }
         }
       }
       if (!cfg) return

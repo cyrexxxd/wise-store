@@ -147,3 +147,24 @@ describe('parsePromoInput (admin form)', () => {
     expect(parsePromoInput({ ...ok, maxUses: '' }, now)).toMatchObject({ ok: true, value: { maxUses: null } })
   })
 })
+
+describe('promo codes and the unban', () => {
+  it('a code for "all products" or a product type does not touch the unban', () => {
+    expect(calc(rule(), [{ slug: 'unban', qty: 1 }])).toEqual({ ok: false, reason: 'not_applicable' })
+    expect(calc(rule({ scope: 'type', scopeType: 'rank' }), [{ slug: 'unban', qty: 1 }])).toEqual({ ok: false, reason: 'not_applicable' })
+    // даже если бы разбан оказался в одной корзине с другими товарами (оформление это запрещает),
+    // скидка — только с остальных: 10% от 500 ₸ Когтей
+    expect(computePromoDiscount(rule(), [{ slug: 'unban', qty: 1, price: 1200 }, { slug: 'claws-100', qty: 1, price: 500 }]))
+      .toEqual({ ok: true, calc: { subtotal: 1700, eligible: 500, discount: 50, total: 1650 } })
+  })
+
+  it('a code explicitly bound to the unban slug applies', () => {
+    expect(calc(rule({ scope: 'slugs', scopeSlugs: ['unban'] }), [{ slug: 'unban', qty: 1 }]))
+      .toEqual({ ok: true, calc: { subtotal: 1200, eligible: 1200, discount: 120, total: 1080 } })
+  })
+
+  it('the admin form cannot pick "unban" as a product type', () => {
+    expect(parsePromoInput({ code: 'UNBAN10', kind: 'percent', value: 10, scope: 'type', scopeType: 'unban' }).ok).toBe(false)
+    expect(parsePromoInput({ code: 'UNBAN10', kind: 'percent', value: 10, scope: 'slugs', scopeSlugs: ['unban'] }).ok).toBe(true)
+  })
+})

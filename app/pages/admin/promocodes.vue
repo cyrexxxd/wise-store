@@ -149,7 +149,7 @@ const fmtDate = (iso: string | null) => (iso ? dateFmt.format(new Date(iso)) : '
 const discountText = (p: Pick<PromoItem, 'kind' | 'value'>) => (p.kind === 'percent' ? `−${p.value}%` : `−${formatKzt(p.value)}`)
 const typeName = (t: ProductType | null) => (t === 'rank' ? 'Роли' : t === 'currency' ? 'Когти' : '—')
 function scopeText(p: PromoItem): string {
-  if (p.scope === 'all') return 'Все товары'
+  if (p.scope === 'all') return 'Все товары, кроме разбана'
   if (p.scope === 'type') return typeName(p.scopeType)
   return (p.scopeSlugs ?? []).map((s) => products.value.find((x) => x.slug === s)?.name ?? s).join(', ')
 }
@@ -219,7 +219,7 @@ onMounted(load)
           <div class="nick-field">
             <label for="pc-scope">На что действует</label>
             <select id="pc-scope" v-model="form.scope">
-              <option value="all">Все товары</option>
+              <option value="all">Все товары (кроме разбана)</option>
               <option value="type">Тип товаров</option>
               <option value="slugs">Выбранные товары</option>
             </select>

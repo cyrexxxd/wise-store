@@ -10,6 +10,7 @@ const links = [
   { to: '/currency', title: 'Когти', icon: 'claws_4' },
   { to: '/crates', title: 'Кейсы', icon: 'crate' },
   { to: '/cosmetics', title: 'Косметика', icon: 'cosmetics' },
+  { to: '/unban', title: 'Разбан', icon: 'key_cosmetic' },
 ]
 const { count, open } = useCart()
 

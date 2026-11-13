@@ -71,9 +71,11 @@ export function promoUnusableReason(p: { active: boolean; expiresAt: Date | null
 }
 
 /// Подходит ли товар под область действия кода. Тип берётся из каталога по slug (в строке заказа его нет).
+/// Разбан — только по коду, явно привязанному к нему (scope 'slugs' со slug 'unban'): «все товары» его не
+/// включают, а тип 'unban' в области «тип» выбрать нельзя (только роли и Когти).
 export function lineMatches(rule: Pick<PromoRule, 'scope' | 'scopeType' | 'scopeSlugs'>, slug: string,
   typeOf: (slug: string) => ProductType | undefined = (s) => findProduct(s)?.type): boolean {
-  if (rule.scope === 'all') return true
+  if (rule.scope === 'all') return typeOf(slug) !== 'unban'
   if (rule.scope === 'type') return rule.scopeType !== null && typeOf(slug) === rule.scopeType
   return rule.scopeSlugs?.includes(slug) ?? false
 }
