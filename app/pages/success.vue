@@ -22,7 +22,7 @@ onMounted(() => {
       </p>
       <p>
         Если за 10 минут ничего не пришло — напишите в
-        <a class="text-link" href="https://discord.gg/GvwpxwJCY" target="_blank" rel="noopener">Discord</a>
+        <a class="text-link" href="https://discord.gg/JXvGKzqjYw" target="_blank" rel="noopener">Discord</a>
         и укажите ник и время оплаты.
       </p>
     </div>

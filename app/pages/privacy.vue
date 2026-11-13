@@ -46,7 +46,7 @@ useSeoMeta({
     <h2>5. Как удалить свои данные</h2>
     <p>
       Напишите на <a href="mailto:wisepvp.support@gmail.com">wisepvp.support@gmail.com</a> или в
-      <a href="https://discord.gg/GvwpxwJCY" target="_blank" rel="noopener">Discord Wise Store</a> с ником и просьбой удалить данные. Данные о завершённых заказах, которые нужны для
+      <a href="https://discord.gg/JXvGKzqjYw" target="_blank" rel="noopener">Discord Wise Store</a> с ником и просьбой удалить данные. Данные о завершённых заказах, которые нужны для
       бухгалтерского учёта, могут быть сохранены дольше в обезличенном виде.
     </p>
   </LegalDoc>

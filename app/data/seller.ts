@@ -32,7 +32,7 @@ export const SELLER: Seller = {
   // телефон публикуется с 28.09 — требование эквайера (Freedom Pay) к контактам
   phone: '+7 776 918 16 18',
   telegram: null,
-  discord: 'https://discord.gg/GvwpxwJCY',
+  discord: 'https://discord.gg/JXvGKzqjYw',
   supportHours: 'ежедневно с 10:00 до 22:00 (Астана, UTC+5)',
 }
 

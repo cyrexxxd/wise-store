@@ -10,7 +10,7 @@ useSeoMeta({ title: 'Оплата не прошла', robots: 'noindex' })
       <p>Платёж отменён или отклонён банком — деньги не списаны, покупка не выдана. Корзина сохранилась, можно попробовать ещё раз.</p>
       <p>
         Если деньги всё-таки списались — напишите в
-        <a class="text-link" href="https://discord.gg/GvwpxwJCY" target="_blank" rel="noopener">Discord</a>
+        <a class="text-link" href="https://discord.gg/JXvGKzqjYw" target="_blank" rel="noopener">Discord</a>
         и укажите ник и время оплаты.
       </p>
     </div>
