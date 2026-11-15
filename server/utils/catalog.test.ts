@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { CATALOG, deliveryCommands, needsBanCheck, publicProducts, validateCheckout } from './catalog'
+import { CATALOG, EVENT_WARNING, deliveryCommands, needsBanCheck, publicProducts, validateCheckout } from './catalog'
 
 describe('catalog', () => {
   it('has the owner prices in tenge and CAT < Wise < Premium order', () => {
     const price = (slug: string) => CATALOG.find((p) => p.slug === slug)!.price
     expect([price('role-cat'), price('role-wise'), price('role-premium')]).toEqual([1599, 2599, 3799])
-    expect(publicProducts('rank').map((p) => p.slug)).toEqual(['role-cat', 'role-wise', 'role-premium'])
+    expect(publicProducts('rank').map((p) => p.slug)).toEqual(['role-cat', 'role-wise', 'role-premium', 'role-event'])
     expect(publicProducts('currency').map((p) => [p.amount, p.price])).toEqual([[100, 500], [250, 1250], [500, 2500], [1100, 5000]])
   })
 
@@ -64,6 +64,40 @@ describe('role bonuses', () => {
     expect(bonus('role-cat')).toEqual(['claws deliver {nick} 100 wise-{delivery}'])
     expect(bonus('role-wise')).toEqual(['claws deliver {nick} 250 wise-{delivery}'])
     expect(bonus('role-premium')).toEqual(['claws deliver {nick} 500 wise-{delivery}'])
+  })
+})
+
+describe('role-event', () => {
+  const event = CATALOG.find((p) => p.slug === 'role-event')!
+  const WARNING = 'При злоупотреблении правами ивентера роль может быть снята.'
+
+  it('costs 1699 ₸, grants LuckPerms group event for 30 days and no Claws', () => {
+    expect(event).toMatchObject({ name: 'Роль Event', type: 'rank', price: 1699, sortOrder: 4, currency: 'KZT' })
+    expect(event.deliver[0]).toBe('lp user {nick} parent addtemp event 30d accumulate')
+    expect(event.deliver.some((t) => t.includes('claws deliver'))).toBe(false)
+    expect(event.icon).toBe('crown_cat')
+  })
+
+  it('carries the warning in the public product and in the delivery tellraw', () => {
+    expect(EVENT_WARNING).toBe(WARNING)
+    expect(publicProducts('rank').find((p) => p.slug === 'role-event')?.warning).toBe(WARNING)
+    const tellraw = event.deliver.find((t) => t.startsWith('tellraw {nick} '))!
+    expect(tellraw).toContain(WARNING)
+    expect(JSON.parse(tellraw.slice('tellraw {nick} '.length))).toBeInstanceOf(Array)
+  })
+
+  it('other roles have no warning, and delivery templates stay out of the public product', () => {
+    expect(publicProducts('rank').filter((p) => p.slug !== 'role-event').some((p) => 'warning' in p)).toBe(false)
+    expect(publicProducts('rank').find((p) => p.slug === 'role-event')).not.toHaveProperty('deliver')
+  })
+
+  it('checkout prices it at 1699 and makes delivery lines with group event', () => {
+    const r = validateCheckout('Notch', [{ slug: 'role-event', qty: 1 }])
+    expect(r.ok && r.total).toBe(1699)
+    if (!r.ok) throw new Error(r.message)
+    const cmds = deliveryCommands(r.lines)
+    expect(cmds.map((c) => c.template)[0]).toBe('lp user {nick} parent addtemp event 30d accumulate')
+    expect(cmds.every((c) => c.target === 'game')).toBe(true)
   })
 })
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // Главная (WEB-004, как store.pvphq.com): «Играть» с IP и «Discord», избранные товары (роли из каталога),
 // правила покупки, блоки «Возврат» и «Поддержка».
-import { PRODUCT_TYPE, useCatalogProductsByType } from '~/composables/useCatalogApi'
+import { EVENT_ROLE_SLUG, PRODUCT_TYPE, useCatalogProductsByType } from '~/composables/useCatalogApi'
 import { PENDING, SELLER } from '~/data/seller'
 import { formatKzt } from '~/utils/formatPrice'
 
@@ -11,7 +11,9 @@ useSeoMeta({
 })
 
 // избранное — роли CAT, Wise и Premium; цены и названия — из каталога, как на /roles
-const { products: roles, pending, error } = useCatalogProductsByType(PRODUCT_TYPE.Rank)
+const { products: allRoles, pending, error } = useCatalogProductsByType(PRODUCT_TYPE.Rank)
+// Event — не ступень лестницы, на главной три колонки; он на /roles
+const roles = computed(() => allRoles.value.filter((p) => p.slug !== EVENT_ROLE_SLUG))
 </script>
 
 <template>

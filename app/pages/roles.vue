@@ -1,17 +1,20 @@
 <script setup lang="ts">
 // Роли — таблица сравнения, как Ranks в store.pvphq.com: колонки CAT → Wise → Premium (иконка, цена,
 // «Купить» сверху и снизу), строки — привилегии по значимости из app/data/perks.ts (сверены с правами групп LuckPerms).
-import { PRODUCT_TYPE, useCatalogProductsByType } from '~/composables/useCatalogApi'
+import { EVENT_ROLE_SLUG, PRODUCT_TYPE, useCatalogProductsByType } from '~/composables/useCatalogApi'
 import { PERKS, type RoleKey } from '~/data/perks'
 import { formatKzt } from '~/utils/formatPrice'
 
 useSeoMeta({
   title: 'Роли',
-  description: 'Роли CAT, Wise и Premium на 30 дней: вся косметика, префикс, кланы и больше. Цены в тенге.',
+  description: 'Роли CAT, Wise и Premium на 30 дней: вся косметика, префикс, кланы и больше. Отдельная роль Event для ведущих ивентов. Цены в тенге.',
 })
 
-const { products, pending, error } = useCatalogProductsByType(PRODUCT_TYPE.Rank)
+const { products: allRoles, pending, error } = useCatalogProductsByType(PRODUCT_TYPE.Rank)
 const { buy, added } = useBuy()
+// таблица сравнения — только лестница CAT → Wise → Premium; Event — отдельным блоком под ней
+const products = computed(() => allRoles.value.filter((p) => p.slug !== EVENT_ROLE_SLUG))
+const eventRole = computed(() => allRoles.value.find((p) => p.slug === EVENT_ROLE_SLUG))
 const roleOf = (slug: string) => slug.replace('role-', '') as RoleKey
 </script>
 
@@ -19,7 +22,7 @@ const roleOf = (slug: string) => slug.replace('role-', '') as RoleKey
   <div class="stack">
     <div class="page-card">
       <h1>Роли</h1>
-      <p>Роль действует 30 дней с момента выдачи. Повторная покупка продлевает срок. Каждая следующая роль включает всё из предыдущей.</p>
+      <p>Роль действует 30 дней с момента выдачи. Повторная покупка продлевает срок. В таблице каждая следующая роль включает всё из предыдущей; роль Event — отдельная, под таблицей.</p>
     </div>
 
     <p v-if="error" class="grid-empty">Не получилось загрузить роли. Попробуйте обновить страницу.</p>
@@ -62,6 +65,21 @@ const roleOf = (slug: string) => slug.replace('role-', '') as RoleKey
           </tfoot>
         </table>
       </div>
+
+      <section v-if="eventRole" class="panel event-role" aria-labelledby="event-role">
+        <ItemIcon :icon="eventRole.icon ?? 'crown_cat'" :size="92" />
+        <div class="event-info">
+          <h2 id="event-role" :class="`rk-${eventRole.tone}`">{{ eventRole.name }}</h2>
+          <p>{{ eventRole.description }}</p>
+          <p v-if="eventRole.warning" class="event-warning">{{ eventRole.warning }}</p>
+        </div>
+        <div class="event-buy">
+          <span class="tier-price price-num">{{ formatKzt(eventRole.price) }}</span>
+          <button class="btn btn-gold btn-sm tier-buy" @click="buy(eventRole, true)">
+            <svg><use href="#ic-cart" /></svg>{{ added === eventRole.slug ? 'Добавлено' : 'Купить' }}
+          </button>
+        </div>
+      </section>
     </template>
   </div>
 </template>

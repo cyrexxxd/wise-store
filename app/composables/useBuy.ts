@@ -8,7 +8,7 @@ export function useBuy() {
   let timer: ReturnType<typeof setTimeout> | undefined
 
   function buy(p: PublicProduct, openCart = false) {
-    add({ slug: p.slug, name: p.name, price: p.price, icon: p.icon ?? 'crate', ...(p.maxQty ? { maxQty: p.maxQty } : {}), ...(p.solo ? { solo: true } : {}) })
+    add({ slug: p.slug, name: p.name, price: p.price, icon: p.icon ?? 'crate', ...(p.maxQty ? { maxQty: p.maxQty } : {}), ...(p.solo ? { solo: true } : {}), ...(p.warning ? { warning: p.warning } : {}) })
     added.value = p.slug
     clearTimeout(timer)
     timer = setTimeout(() => { added.value = null }, 900)

@@ -192,3 +192,19 @@ describe('unban is a separate order', () => {
     expect(parseCartItems(JSON.stringify(items))).toEqual(items)
   })
 })
+
+describe('item warning (роль Event)', () => {
+  const warning = 'При злоупотреблении правами ивентера роль может быть снята.'
+  const event = { slug: 'role-event', name: 'Роль Event', price: 1699, icon: 'crown_cat', warning }
+
+  it('keeps the warning in the cart and in the restored cart', () => {
+    const items = addCartItem([], event)
+    expect(items[0]).toMatchObject({ qty: 1, warning })
+    expect(addCartItem(items, event)[0]).toMatchObject({ qty: 2, warning })
+    expect(parseCartItems(JSON.stringify(items))[0]?.warning).toBe(warning)
+  })
+
+  it('drops a corrupted warning field', () => {
+    expect(parseCartItems(JSON.stringify([{ ...makeItem(), warning: 5 }]))).toEqual([])
+  })
+})

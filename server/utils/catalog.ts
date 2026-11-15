@@ -34,6 +34,8 @@ export interface StoreProduct {
   maxQty?: number
   /** Только отдельным заказом — без других товаров в корзине (разбан). */
   solo?: boolean
+  /** Предупреждение покупателю: на карточке, в корзине до оплаты и в сообщении о выдаче. */
+  warning?: string
 }
 
 /// Кто выдаёт строку: game — WiseDelivery на CAT (игрок в сети), proxy — CATDeviceProxy на прокси (разбан).
@@ -47,9 +49,10 @@ export interface CatalogEntry extends StoreProduct {
 }
 
 const ROLE_DAYS = 30
+export const EVENT_WARNING = 'При злоупотреблении правами ивентера роль может быть снята.'
 
 /// clawsBonus — Когти в подарок к каждой покупке роли (отдельная строка выдачи со своим UUID → свой ref).
-function role(slug: string, name: string, group: string, price: number, sortOrder: number, tone: string, description: string, clawsBonus = 0): CatalogEntry {
+function role(slug: string, name: string, group: string, price: number, sortOrder: number, tone: string, description: string, clawsBonus = 0, extra: { icon?: string; warning?: string } = {}): CatalogEntry {
   return {
     slug,
     name,
@@ -58,12 +61,14 @@ function role(slug: string, name: string, group: string, price: number, sortOrde
     price,
     currency: 'KZT',
     sortOrder,
-    icon: `crown_${group}`,
+    // отдельной иконки может не быть — тогда extra.icon указывает на существующую
+    icon: extra.icon ?? `crown_${group}`,
     tone,
+    ...(extra.warning ? { warning: extra.warning } : {}),
     deliver: [
       `lp user {nick} parent addtemp ${group} ${ROLE_DAYS}d accumulate`,
       ...(clawsBonus > 0 ? [`claws deliver {nick} ${clawsBonus} wise-{delivery}`] : []),
-      `tellraw {nick} ${JSON.stringify([{ text: 'Магазин » ', color: 'gold' }, { text: `${name} выдана на ${ROLE_DAYS} дней. Спасибо за поддержку!`, color: 'white' }])}`,
+      `tellraw {nick} ${JSON.stringify([{ text: 'Магазин » ', color: 'gold' }, { text: `${name} выдана на ${ROLE_DAYS} дней. Спасибо за поддержку!`, color: 'white' }, ...(extra.warning ? [{ text: `\n${extra.warning}`, color: 'red' }] : [])])}`,
     ],
   }
 }
@@ -93,6 +98,8 @@ export const CATALOG: readonly CatalogEntry[] = [
   role('role-cat', 'Роль CAT', 'cat', 1599, 1, 'cat', 'Косметика сервера (кроме легендарной), тримы на броню, создание клана, 13 наборов китов и 100 Когтей к каждой покупке. 30 дней, повторная покупка продлевает срок.', 100),
   role('role-wise', 'Роль Wise', 'wise', 2599, 2, 'wise', 'Всё, что даёт CAT, плюс легендарная косметика, свой префикс и суффикс, цвет ника, 15 наборов китов и 250 Когтей к каждой покупке. 30 дней, повторная покупка продлевает срок.', 250),
   role('role-premium', 'Роль Premium', 'premium', 3799, 3, 'premium', 'Высшая роль: всё, что даёт Wise, плюс права ивентов, 18 наборов китов и 500 Когтей к каждой покупке. 30 дней, повторная покупка продлевает срок.', 500),
+  // отдельная роль для ивентов, не ступень лестницы; иконки crown_event нет — пока crown_cat
+  role('role-event', 'Роль Event', 'event', 1699, 4, 'event', 'Отдельная роль только для проведения ивентов: право запускать и вести ивенты через /event. Не входит в лестницу CAT, Wise и Premium и не даёт их привилегий. 30 дней, повторная покупка продлевает срок.', 0, { icon: 'crown_cat', warning: EVENT_WARNING }),
   claws('claws-100', 100, 0, 500, 10, 'claws_1'),
   claws('claws-250', 250, 0, 1250, 11, 'claws_2'),
   claws('claws-500', 500, 0, 2500, 12, 'claws_3'),

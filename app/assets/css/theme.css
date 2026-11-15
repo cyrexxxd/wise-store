@@ -6,6 +6,7 @@
   .rk-cat     { color: #FF6B5E; }
   .rk-wise    { color: #3DD68C; }
   .rk-premium { color: #B98CFF; }
+  .rk-event   { color: #FFB84D; }
 
   /* ================= главная ================= */
 
@@ -77,6 +78,15 @@
   /* Первая колонка (названия строк) прилипает при горизонтальной прокрутке — на телефоне,
      долистав до нужной роли, видно, что сравниваешь. min-width держит колонки читаемыми,
      а прокрутка остаётся внутри .tbl-scroll, не у страницы. */
+
+  /* отдельный блок роли Event под таблицей сравнения (/roles) */
+  .event-role { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+  .event-role .event-info { flex: 1 1 320px; min-width: 0; }
+  .event-role h2 { margin: 0 0 6px; }
+  .event-role p { margin: 6px 0 0; max-width: 70ch; font-size: .94rem; }
+  .event-role .event-warning, .cart-warning { color: var(--red); font-size: .84rem; }
+  .cart-warning { margin: 0; text-align: center; }
+  .event-role .event-buy { display: flex; flex-direction: column; align-items: center; gap: 8px; }
 
   .cmp { --cmp-label-w: 240px; table-layout: fixed; min-width: 640px; }
   @media (max-width: 560px) { .cmp { --cmp-label-w: 170px; min-width: 520px; } }

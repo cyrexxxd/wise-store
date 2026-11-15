@@ -26,7 +26,12 @@ export interface PublicProduct {
   maxQty?: number
   /** Только отдельным заказом (разбан). */
   solo?: boolean
+  /** Предупреждение покупателю (роль Event). */
+  warning?: string
 }
+
+/// Роль Event — не ступень лестницы CAT → Wise → Premium: в таблице сравнения и на главной её нет.
+export const EVENT_ROLE_SLUG = 'role-event'
 
 export const PRODUCT_TYPE = {
   Rank: 'rank',

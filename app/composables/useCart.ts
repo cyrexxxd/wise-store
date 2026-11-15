@@ -15,6 +15,8 @@ export interface CartItem {
   maxQty?: number
   /// только отдельным заказом (разбан): вместе с другими товарами оформить нельзя
   solo?: boolean
+  /// предупреждение до оплаты (роль Event)
+  warning?: string
 }
 
 // v2: цены в тенге и свои slug товаров (v1 — рубли и id EasyDonate, такие корзины не восстанавливаем)
@@ -32,7 +34,8 @@ function isCartItem(value: unknown): value is CartItem {
     typeof v.qty === 'number' &&
     v.qty > 0 &&
     (v.maxQty === undefined || (typeof v.maxQty === 'number' && v.maxQty > 0)) &&
-    (v.solo === undefined || typeof v.solo === 'boolean')
+    (v.solo === undefined || typeof v.solo === 'boolean') &&
+    (v.warning === undefined || typeof v.warning === 'string')
   )
 }
 
@@ -58,7 +61,7 @@ export function parseCartItems(raw: string | null): CartItem[] {
 export function addCartItem(items: readonly CartItem[], item: Omit<CartItem, 'qty'>): CartItem[] {
   const existing = items.find((i) => i.slug === item.slug)
   if (existing) {
-    return items.map((i) => (i.slug === item.slug ? { ...i, maxQty: item.maxQty, solo: item.solo, qty: capQty(item, i.qty + 1) } : i))
+    return items.map((i) => (i.slug === item.slug ? { ...i, maxQty: item.maxQty, solo: item.solo, warning: item.warning, qty: capQty(item, i.qty + 1) } : i))
   }
   return [...items, { ...item, qty: 1 }]
 }
