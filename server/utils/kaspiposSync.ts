@@ -3,6 +3,7 @@
 /// Песочницы нет — любая оплата настоящая и получает выдачу.
 import { commentPrefix, findInvoiceByComment, getRemoteInvoice, type FetchFn, type KaspiInvoice, type KaspiPosConfig } from './kaspipos'
 import { notifyAlert, notifyOrderPaid } from './discord'
+import { invoiceUnchanged, markOpenWorkDirty, rememberInvoice, type WatchedOrder } from './openWork'
 import { linkProviderRef, markPaid, orderByProviderRef, refundOrder, setProviderStatus, type Db, type PaidResult } from './orders'
 
 export type KaspiPosApplyResult = PaidResult | 'status_saved' | 'unknown_invoice' | 'refunded' | 'not_found'
@@ -79,4 +80,45 @@ export async function syncKaspiPosOrder(db: Db, cfg: KaspiPosConfig, fetchFn: Fe
     ref = String(found)
   }
   return applyKaspiPosInvoice(db, await getRemoteInvoice(cfg, fetchFn, Number(ref)), opts)
+}
+
+/// Подпись ответа Kaspi: пока она та же, что уже применена к базе, применять заново нечего.
+export const invoiceSignature = (inv: KaspiInvoice): string => `${inv.status}|${inv.rawStatus}|${inv.amountKzt}|${inv.returnedKzt}`
+
+export type WatchedResult = KaspiPosApplyResult | 'unchanged'
+
+/// Применить ответ Kaspi, только если он изменился с прошлого применения (фоновая сверка, openWork.ts): иначе в
+/// базу не ходим. getDb вызывается лениво. Применили — списки сверки перечитываются (заказ мог закрыться).
+/// Подпись запоминается только после успешного применения: ошибка базы → следующий тик повторит.
+export async function applyIfChanged(getDb: () => Promise<Db>, invId: number, inv: KaspiInvoice, opts: { allowTestDelivery: boolean }): Promise<WatchedResult> {
+  const sig = invoiceSignature(inv)
+  if (invoiceUnchanged(invId, sig)) return 'unchanged'
+  const result = await applyKaspiPosInvoice(await getDb(), inv, opts)
+  rememberInvoice(invId, sig)
+  markOpenWorkDirty()
+  return result
+}
+
+/// Фоновая сверка неоплаченного заказа из списка в памяти: Kaspi спрашиваем всегда, базу трогаем только при
+/// изменении (счёт нашёлся по комментарию, заказ стал lost, статус счёта сменился). То же, что syncKaspiPosOrder,
+/// но без чтения базы на каждый тик. o — запись списка: найденный счёт и статус lost запоминаются в ней.
+export async function syncWatchedOrder(getDb: () => Promise<Db>, cfg: KaspiPosConfig, fetchFn: FetchFn, o: WatchedOrder,
+  nowMs: number, opts: { allowTestDelivery: boolean }): Promise<WatchedResult> {
+  if (!o.providerRef) {
+    const found = await findInvoiceByComment(cfg, fetchFn, commentPrefix(o.invId))
+    if (found === null) {
+      if ((nowMs - o.createdAtMs) / 1000 > LOST_INVOICE_SECONDS && o.providerStatus !== 'lost') {
+        await setProviderStatus(await getDb(), o.invId, 'lost')
+        o.providerStatus = 'lost'
+      }
+      return 'not_found'
+    }
+    const linked = await linkProviderRef(await getDb(), o.invId, String(found), 'kaspipos')
+    // привязали сами или заказ уже привязан другим путём (страница ожидания) — список в памяти устарел
+    markOpenWorkDirty()
+    if (!linked) return 'unknown_invoice'
+    console.info(`[kaspipos] заказ ${o.invId}: счёт ${found} найден по комментарию и привязан`)
+    o.providerRef = String(found)
+  }
+  return applyIfChanged(getDb, o.invId, await getRemoteInvoice(cfg, fetchFn, Number(o.providerRef)), opts)
 }

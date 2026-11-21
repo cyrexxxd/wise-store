@@ -70,3 +70,25 @@ export async function notifyOrderPaid(db: Db, invId: number): Promise<void> {
 export function notifyAlert(text: string): void {
   void notifyDiscord(`⚠️ ${text}`)
 }
+
+/// Тревога «база недоступна»: магазин при этом выглядит живым (главная и каталог отдаются), а заказы не
+/// создаются — в октябре и ноябре 2026 такой простой дважды длился неделями незамеченным. Зовут оформление
+/// заказа и фоновая сверка; повтор — не чаще раза в DB_ALERT_EVERY_MS, пока база не ответит (notifyDbUp).
+export const DB_ALERT_EVERY_MS = 3 * 60 * 60_000
+let dbDownAlertAt: number | undefined
+
+/// true — тревога отправлена (а не подавлена как повтор).
+export function notifyDbDown(reason: string, nowMs: number = Date.now()): boolean {
+  if (dbDownAlertAt !== undefined && nowMs - dbDownAlertAt < DB_ALERT_EVERY_MS) return false
+  dbDownAlertAt = nowMs
+  notifyAlert(`База магазина недоступна — заказы не создаются: ${reason.slice(0, 300)}`)
+  return true
+}
+
+/// База ответила. true — до этого была тревога, отправлено «снова работает».
+export function notifyDbUp(): boolean {
+  if (dbDownAlertAt === undefined) return false
+  dbDownAlertAt = undefined
+  void notifyDiscord('✅ База магазина снова доступна — заказы создаются')
+  return true
+}

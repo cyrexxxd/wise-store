@@ -12,6 +12,7 @@
 /// Velocity-прокси (разбан). Каждый плагин видит и подтверждает только свои строки.
 import { deliveryCommands, type CheckoutLine, type DeliveryTarget } from './catalog'
 import { notifyAlert } from './discord'
+import { markOpenWorkDirty, noteGameDelivery } from './openWork'
 import { markProxyOpen } from './unbanQueue'
 import { checkPromo, releasePromoUse, reservePromoUse, settlePromoUse } from './promoReservations'
 import { sameAmount } from './robokassa'
@@ -176,24 +177,24 @@ export async function refundOrder(db: Db, invId: number): Promise<{ undelivered:
     )
     const done = await q.query(`SELECT 1 FROM deliveries WHERE inv_id = $1 AND status = 'done'`, [invId])
     return { undelivered: cancelled.length, delivered: done.length }
-  })
+  }).finally(markOpenWorkDirty)
 }
 
-export interface KaspiOrderToSync { invId: number; providerRef: string | null; ageSeconds: number }
+export interface KaspiOrderToSync { invId: number; providerRef: string | null; providerStatus: string | null; ageSeconds: number }
 
 /// Неоплаченные заказы кассира Kaspi (kaspipos) моложе 25 ч (счёт живёт 24 ч) — для фоновой сверки со статусом в Kaspi.
 /// Без заказов, у которых счёта точно нет (не привязан и помечен error), и без окончательных статусов
 /// (отклонён/истёк — у Kaspi в оплату не переходят). Заказы других провайдеров сюда не попадают.
 export async function kaspiOrdersToSync(db: Db, limit = 100): Promise<KaspiOrderToSync[]> {
-  const rows = await db.query<{ inv_id: number; provider_ref: string | null; age: string }>(
-    `SELECT inv_id, provider_ref, extract(epoch FROM now() - created_at)::int::text AS age FROM orders
+  const rows = await db.query<{ inv_id: number; provider_ref: string | null; provider_status: string | null; age: string }>(
+    `SELECT inv_id, provider_ref, provider_status, extract(epoch FROM now() - created_at)::int::text AS age FROM orders
       WHERE provider = 'kaspipos' AND status = 'pending' AND created_at > now() - interval '25 hours'
         AND NOT (provider_ref IS NULL AND coalesce(provider_status, '') = 'error')
         AND coalesce(provider_status, '') NOT IN ('cancelled', 'expired')
       ORDER BY created_at DESC LIMIT $1`,
     [limit],
   )
-  return rows.map((r) => ({ invId: Number(r.inv_id), providerRef: r.provider_ref, ageSeconds: Number(r.age) }))
+  return rows.map((r) => ({ invId: Number(r.inv_id), providerRef: r.provider_ref, providerStatus: r.provider_status, ageSeconds: Number(r.age) }))
 }
 
 /// Оплаченные заказы кассира Kaspi (kaspipos) с ещё не выданными строками — проверить, не вернули ли деньги:
@@ -289,6 +290,7 @@ export async function markPaid(db: Db, invId: number, outSum: string, raw: Recor
   opts: { allowTestDelivery?: boolean; provider?: Provider; forceTest?: boolean; isTest?: boolean } = {}): Promise<PaidResult> {
   let latePromo = false
   let proxyLines = false
+  let gameNick: string | null = null
   const result = await db.tx<PaidResult>(async (q) => {
     const rows = await q.query<{ nick: string; items: unknown; amount_kzt: string; status: string; is_test: boolean; provider: string }>(
       'SELECT nick, items, amount_kzt, status, is_test, provider FROM orders WHERE inv_id = $1 FOR UPDATE',
@@ -314,12 +316,16 @@ export async function markPaid(db: Db, invId: number, outSum: string, raw: Recor
         [invId, cmd.lineNo, order.nick, cmd.template, cmd.target],
       )
       if (cmd.target === 'proxy') proxyLines = true
+      else gameNick = order.nick
     }
     return 'paid'
   })
   // строки для прокси видны другим соединениям только после коммита — флаг опроса ставится после него
   // (иначе опрос мог бы не увидеть строку, решить «очередь пуста» и перестать ходить в базу)
   if (result === 'paid' && proxyLines) markProxyOpen()
+  // то же для опроса WiseDelivery и списков фоновой сверки (openWork.ts): заказ ушёл из неоплаченных
+  if (result === 'paid' && gameNick !== null) noteGameDelivery(gameNick)
+  if (result === 'paid' || result === 'paid_test') markOpenWorkDirty()
   // тревога — после коммита: оплата уже записана, уведомление её не задерживает
   if (latePromo) {
     console.error(`[promo] заказ ${invId} оплачен после освобождения резерва промокода — лимит кода мог быть превышен, сверить вручную`)
@@ -376,7 +382,7 @@ export interface ConfirmedRow {
 /// Строка чужого адресата (target) не трогается — для этого плагина её нет. null — строки нет (неверный id).
 /// FOR UPDATE: два одновременных подтверждения одной строки идут по очереди — второе видит статус после первого.
 async function confirmRow(db: Db, id: string, success: boolean, error: string | null, target: DeliveryTarget): Promise<ConfirmedRow | null> {
-  return db.tx(async (q) => {
+  const row = await db.tx<ConfirmedRow | null>(async (q) => {
     const prev = await q.query<{ status: string; error: string | null }>(
       'SELECT status, error FROM deliveries WHERE id = $1::uuid AND target = $2 FOR UPDATE', [id, target])
     if (!prev[0]) return null
@@ -394,6 +400,16 @@ async function confirmRow(db: Db, id: string, success: boolean, error: string | 
     if (success && afterRefund) console.error(`[delivery] заказ ${r.inv_id}: строка выдана ПОСЛЕ возврата денег — снять вручную`)
     return { invId: Number(r.inv_id), nick: r.nick, prevStatus: prev[0].status, status: r.status }
   })
+  // строка закрыта — списки сверки перечитать (база сейчас не спит, лишнего пробуждения нет)
+  if (row) markOpenWorkDirty()
+  return row
+}
+
+/// Ники (в нижнем регистре) с открытыми строками выдачи game — для опроса WiseDelivery без базы (openWork.ts).
+export async function openGameNicks(db: Db): Promise<string[]> {
+  const rows = await db.query<{ nick: string }>(
+    `SELECT DISTINCT lower(nick) AS nick FROM deliveries WHERE target = 'game' AND status IN ('pending', 'claimed')`)
+  return rows.map((r) => r.nick)
 }
 
 /// Подтверждение WiseDelivery (только строки game). false — строки нет (неверный id).

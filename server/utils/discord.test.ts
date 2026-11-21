@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { formatPaid, notifyDiscord } from './discord'
+import { DB_ALERT_EVERY_MS, formatPaid, notifyDbDown, notifyDbUp, notifyDiscord } from './discord'
 
 const URL = 'https://discord.com/api/webhooks/123456/abc-DEF_789'
 
@@ -57,5 +57,20 @@ describe('notifyDiscord', () => {
     await expect(notifyDiscord('hi', { url: URL, post })).resolves.toBe(false)
     const post500 = vi.fn().mockResolvedValue({ status: 500 })
     await expect(notifyDiscord('hi', { url: URL, post: post500 })).resolves.toBe(false)
+  })
+})
+
+describe('database outage alert', () => {
+  it('alerts once per outage window and reports the recovery once', () => {
+    const T0 = 1_800_000_000_000
+    expect(notifyDbUp()).toBe(false)                                  // тревоги не было — сообщать нечего
+    expect(notifyDbDown('exceeded the quota', T0)).toBe(true)
+    expect(notifyDbDown('exceeded the quota', T0 + 30_000)).toBe(false)
+    expect(notifyDbDown('exceeded the quota', T0 + DB_ALERT_EVERY_MS - 1)).toBe(false)
+    expect(notifyDbDown('exceeded the quota', T0 + DB_ALERT_EVERY_MS)).toBe(true)
+    expect(notifyDbUp()).toBe(true)
+    expect(notifyDbUp()).toBe(false)
+    expect(notifyDbDown('again', T0 + DB_ALERT_EVERY_MS + 60_000)).toBe(true)   // новый простой — новая тревога
+    notifyDbUp()
   })
 })

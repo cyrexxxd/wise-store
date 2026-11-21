@@ -9,7 +9,9 @@
 /// Разбан — только на забаненный ник: по списку банов от CATDeviceProxy в памяти (banList.ts), до заказа и счёта.
 import { nickBanState } from '../utils/banList'
 import { needsBanCheck, validateCheckout } from '../utils/catalog'
+import { notifyDbDown } from '../utils/discord'
 import { createRemoteInvoice, invoiceDescription, KaspiPosError, kaspiUserMessage } from '../utils/kaspipos'
+import { markOpenWorkDirty } from '../utils/openWork'
 import { createOrder, createOrderWithPromo, kaspiInvoicesToday, openKaspiInvoicesForPhone, setProviderRef, setProviderStatus, type Db, type Provider } from '../utils/orders'
 import { normalizeKzPhone, phoneHash } from '../utils/phone'
 import { normalizePromoCode, PROMO_MESSAGES, PromoError } from '../utils/promocodes'
@@ -57,6 +59,7 @@ export default defineEventHandler(async (event) => {
     db = await useDb()
   } catch (error) {
     console.error('[checkout] база недоступна', error)
+    notifyDbDown(error instanceof Error ? error.message : String(error))
     throw createError({ statusCode: 502, data: { message: 'Не получилось создать заказ. Попробуйте через минуту.' } })
   }
 
@@ -70,6 +73,7 @@ export default defineEventHandler(async (event) => {
     } catch (error) {
       if (error instanceof PromoError) throw createError({ statusCode: 409, data: { message: error.message, promo: true } })
       console.error('[checkout] заказ не создан', error)
+      notifyDbDown(error instanceof Error ? error.message : String(error))
       throw createError({ statusCode: 502, data: { message: 'Не получилось создать заказ. Попробуйте через минуту.' } })
     }
   }
@@ -90,6 +94,8 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 429, data: { message: 'Оплата через Kaspi на сегодня недоступна — оплатите картой или попробуйте завтра.' } })
   }
   const order = await newOrder(false, 'kaspipos', hash)
+  // новый неоплаченный заказ — фоновая сверка перечитает списки (и ещё раз, когда к заказу привяжется счёт)
+  markOpenWorkDirty()
   const pay = `/pay/${order.invId}?t=${order.token}`
   let ref: number
   try {
@@ -102,12 +108,14 @@ export default defineEventHandler(async (event) => {
       // сессия/версия: Kaspi не принял запрос кассира — счёта нет; заказ закрываем (и резерв промокода), оплату скрываем
       markKaspiPosDead(error.message)
       await setProviderStatus(db, order.invId, 'error').catch(() => {})
+      markOpenWorkDirty()
       throw createError({ statusCode: 503, data: { message: kaspiUserMessage(error) } })
     }
     if (error instanceof KaspiPosError && error.definitiveRejection) {
       // внятный отказ Kaspi (неверный номер и т.п.) — счёта нет: страница сразу покажет ошибку, сверка заказ не трогает,
       // резерв промокода освобождается (setProviderStatus)
       await setProviderStatus(db, order.invId, 'error').catch(() => {})
+      markOpenWorkDirty()
       throw createError({ statusCode: 502, data: { message: kaspiUserMessage(error) } })
     }
     // сеть, таймаут, 5xx, непонятный ответ — счёт мог создаться: сверка найдёт его по комментарию, покупатель ждёт;
@@ -116,6 +124,7 @@ export default defineEventHandler(async (event) => {
   }
   try {
     await setProviderRef(db, order.invId, String(ref), 'pending')
+    markOpenWorkDirty()
   } catch (error) {
     // счёт в Kaspi уже есть: сверка найдёт его по комментарию и привяжет
     console.error(`[checkout] счёт Kaspi ${ref} не привязан к заказу ${order.invId}`, error)

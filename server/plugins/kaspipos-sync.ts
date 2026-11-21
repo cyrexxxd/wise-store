@@ -3,21 +3,59 @@
 /// если владелец вернул деньги в Kaspi Pay, заказ помечается refunded и невыданное не выдаётся.
 /// Раз в 10 минут, даже без ждущих заказов, проверяется, что сессия кассира жива: умерла — оплата Kaspi скрывается и в лог пишется ошибка (её ловит монитор).
 /// Работает, если заданы NUXT_KASPIPOS_*.
-/// Раз в 5 минут (и без Kaspi — нужна только база) освобождаются резервы промокодов с истёкшим сроком (WEB-005):
-/// lost-счёт не нашёлся за 25 ч, неоплаченная Robokassa. Лимит кода от этого не зависит (оформление само не считает
-/// просроченные резервы и чистит их по своему коду), очистка приводит статусы в порядок для админки.
-/// На том же 5-минутном тике (база в нём опрашивается всегда) — страховка очереди разбанов: флаг «очередь пуста»
-/// живёт в памяти процесса и при перекрытии старого и нового процесса на Render мог остаться false при висящей
-/// строке proxy. Запрос делается, только если флаг сейчас false, — новых пробуждений Neon он не добавляет.
-import { checkSession, getRemoteInvoice, KaspiPosError } from '../utils/kaspipos'
-import { applyKaspiPosInvoice, syncKaspiPosOrder } from '../utils/kaspiposSync'
-import { hasOpenProxyRows, kaspiOrdersToSync, kaspiposPaidUndelivered } from '../utils/orders'
+///
+/// БАЗА НА ТИКЕ НЕ ЧИТАЕТСЯ (инциденты 2026-10-28 и 2026-11-19: Neon не засыпал и сжигал месячную квоту).
+/// Списки заказов лежат в памяти (server/utils/openWork.ts), тик спрашивает по ним только Kaspi, а в базу идёт,
+/// когда ответ Kaspi изменился. Сами списки читаются из базы (loadSnapshot), когда в процессе что-то изменилось
+/// (заказ создан, оплачен, строка подтверждена — база в этот момент и так не спит), раз в час и дважды после старта.
+/// Тем же чтением (и без Kaspi — нужна только база):
+///  • освобождаются резервы промокодов с истёкшим сроком (WEB-005): lost-счёт не нашёлся за 25 ч, неоплаченная
+///    Robokassa. Лимит кода от этого не зависит (оформление само не считает просроченные резервы и чистит их по
+///    своему коду), очистка приводит статусы в порядок для админки;
+///  • страховка очереди разбанов: флаг «очередь пуста» живёт в памяти процесса и при перекрытии старого и нового
+///    процесса на Render мог остаться false при висящей строке proxy;
+///  • перечитываются ники с открытой выдачей для опроса WiseDelivery.
+import { notifyDbDown, notifyDbUp } from '../utils/discord'
+import { checkSession, getRemoteInvoice, KaspiPosError, type KaspiPosConfig } from '../utils/kaspipos'
+import { applyIfChanged, syncWatchedOrder } from '../utils/kaspiposSync'
+import { openWorkSyncDue, syncOpenWork, watchedPaidOpen, watchedUnpaid, type OpenWorkSnapshot } from '../utils/openWork'
+import { hasOpenProxyRows, kaspiOrdersToSync, kaspiposPaidUndelivered, openGameNicks } from '../utils/orders'
 import { releaseExpiredPromoHolds } from '../utils/promoReservations'
 import { markProxyOpen, proxyQueueMaybeOpen } from '../utils/unbanQueue'
 
 const TICK_MS = 30_000
 const OLD_EVERY_TICKS = 10
 const SESSION_CHECK_TICKS = 20
+/// Счёт Kaspi живёт 24 ч; запас час — как в kaspiOrdersToSync.
+const WATCH_SECONDS = 25 * 3600
+
+/// Единственное место, где сверка читает базу без повода от Kaspi.
+async function loadSnapshot(cfg: KaspiPosConfig | null): Promise<OpenWorkSnapshot> {
+  const db = await useDb()
+  try {
+    const released = await releaseExpiredPromoHolds(db)
+    if (released) console.info(`[promo] освобождено просроченных резервов промокодов: ${released}`)
+  } catch (error) {
+    console.warn('[promo] очистка резервов не удалась', error instanceof Error ? error.message : error)
+  }
+  if (!proxyQueueMaybeOpen()) {
+    try {
+      if (await hasOpenProxyRows(db)) {
+        console.warn('[unban] найдены открытые разбаны при закрытом флаге очереди — открываю')
+        markProxyOpen()
+      }
+    } catch (error) {
+      console.warn('[unban] проверка очереди разбанов не удалась', error instanceof Error ? error.message : error)
+    }
+  }
+  const gameNicks = await openGameNicks(db)
+  if (!cfg) return { gameNicks, unpaid: [], paidOpen: [] }
+  const now = Date.now()
+  const unpaid = (await kaspiOrdersToSync(db)).map((o) => ({
+    invId: o.invId, providerRef: o.providerRef, providerStatus: o.providerStatus, createdAtMs: now - o.ageSeconds * 1000,
+  }))
+  return { gameNicks, unpaid, paidOpen: await kaspiposPaidUndelivered(db) }
+}
 
 export default defineNitroPlugin(() => {
   let running = false
@@ -25,41 +63,30 @@ export default defineNitroPlugin(() => {
   const tick = async () => {
     const cfg = useKaspiPos()
     if (!useRuntimeConfig().databaseUrl || running) return
-    // без Kaspi база нужна только для очистки резервов — не чаще раза в 5 минут
-    if (!cfg && (tickNo + 1) % OLD_EVERY_TICKS !== 0) {
-      tickNo++
-      return
-    }
     running = true
     tickNo++
     let talked = false
     try {
-      const db = await useDb()
-      if (tickNo % OLD_EVERY_TICKS === 0) {
+      if (openWorkSyncDue(Date.now())) {
         try {
-          const released = await releaseExpiredPromoHolds(db)
-          if (released) console.info(`[promo] освобождено просроченных резервов промокодов: ${released}`)
+          await syncOpenWork(Date.now(), () => loadSnapshot(cfg))
+          notifyDbUp()
         } catch (error) {
-          console.warn('[promo] очистка резервов не удалась', error instanceof Error ? error.message : error)
-        }
-        if (!proxyQueueMaybeOpen()) {
-          try {
-            if (await hasOpenProxyRows(db)) {
-              console.warn('[unban] найдены открытые разбаны при закрытом флаге очереди — открываю')
-              markProxyOpen()
-            }
-          } catch (error) {
-            console.warn('[unban] проверка очереди разбанов не удалась', error instanceof Error ? error.message : error)
-          }
+          // база не отвечает (квота Neon, сеть): владелец узнаёт сразу, а не по жалобам покупателей
+          notifyDbDown(error instanceof Error ? error.message : String(error))
+          throw error
         }
       }
       if (!cfg) return
       const allowTestDelivery = String(useRuntimeConfig().deliveryAllowTest) === '1'
-      for (const o of await kaspiOrdersToSync(db)) {
+      for (const o of watchedUnpaid()) {
+        const ageSeconds = (Date.now() - o.createdAtMs) / 1000
+        // счёт истёк — заказ уйдёт из списка при следующем чтении базы
+        if (ageSeconds > WATCH_SECONDS) continue
         // старше часа (и потерянные, lost) — раз в 5 минут
-        if (o.ageSeconds > 3600 && tickNo % OLD_EVERY_TICKS !== 0) continue
+        if (ageSeconds > 3600 && tickNo % OLD_EVERY_TICKS !== 0) continue
         try {
-          await syncKaspiPosOrder(db, cfg, kaspiposFetch, o, { allowTestDelivery })
+          await syncWatchedOrder(useDb, cfg, kaspiposFetch, o, Date.now(), { allowTestDelivery })
           talked = true
           markKaspiPosAlive()
         } catch (error) {
@@ -71,9 +98,9 @@ export default defineNitroPlugin(() => {
         }
       }
       if (!kaspiPosDead() && tickNo % OLD_EVERY_TICKS === 0) {
-        for (const o of await kaspiposPaidUndelivered(db)) {
+        for (const o of watchedPaidOpen()) {
           try {
-            await applyKaspiPosInvoice(db, await getRemoteInvoice(cfg, kaspiposFetch, Number(o.providerRef)), { allowTestDelivery })
+            await applyIfChanged(useDb, o.invId, await getRemoteInvoice(cfg, kaspiposFetch, Number(o.providerRef)), { allowTestDelivery })
             talked = true
           } catch (error) {
             if (error instanceof KaspiPosError && error.sessionDead) {
