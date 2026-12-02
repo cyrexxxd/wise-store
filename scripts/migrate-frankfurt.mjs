@@ -199,7 +199,9 @@ export async function applyMigration(dst, source, decisions = {}) {
       const cols = plan.dstColumns[table].filter((c) => !drop.includes(c) && Object.prototype.hasOwnProperty.call(row, c))
       const list = cols.map((c) => `"${c}"`).join(', ')
       const rows = await q.query(
-        `INSERT INTO ${table} (${list}) ${overriding ? 'OVERRIDING SYSTEM VALUE ' : ''}SELECT ${list} FROM jsonb_populate_record(NULL::${table}, $1::jsonb) RETURNING *`,
+        `INSERT INTO ${table} (${list}) ${overriding ? 'OVERRIDING SYSTEM VALUE ' : ''}SELECT ${list} FROM jsonb_populate_record(NULL::${table}, $1::text::jsonb) RETURNING *`,
+        // ::text::jsonb — параметр уходит строкой: с типом jsonb драйвер postgres.js кодирует строку ещё раз,
+        // в базу приходит jsonb-скаляр и populate_record падает (22023). PGlite этого не делает — тесты не ловили.
         [JSON.stringify(row)])
       return rows[0]
     }
