@@ -10,13 +10,21 @@
 /// Разбан выдаёт не WiseDelivery (забаненный на CAT не зайдёт), а CATDeviceProxy на Velocity-прокси, где живёт
 /// LiteBans: строка выдачи с target 'proxy'. Шаблон «unban {nick}» для прокси — только маркер: какие команды
 /// LiteBans выполнить (unban, unbanip), решает плагин по активным банам ника.
+///
+/// Пак моделей (MC-023 4в) выдаётся одной командой CATCosmetics «cosmetics givepack {nick} <id>» — она идемпотентна
+/// (уже купленное пропускается). На сервере в delivery.allowed-commands WiseDelivery нужен префикс
+/// «cosmetics givepack {nick} ». Паки закрыты флагом FLAGS.packsEnabled.
+///
+/// Подарок (MC-023, этап 2): вместо обычного «Спасибо за поддержку» получатель видит «Тебе подарил <ник>: <товар>»
+/// (giftTellraw). Бонус первой покупки (FLAGS.firstPurchaseBonus): +50% Когтей к первому оплаченному заказу ника —
+/// решает markPaid (orders.ts), здесь только расчёт.
 
 /// Контракт витрины — тот же, что PublicProduct в app/composables/useCatalogApi.ts.
 export interface StoreProduct {
   slug: string
   name: string
   description: string
-  type: 'rank' | 'currency' | 'unban'
+  type: 'rank' | 'currency' | 'unban' | 'pack'
   /** Цена в тенге (целое). */
   price: number
   currency: 'KZT'
@@ -36,6 +44,16 @@ export interface StoreProduct {
   solo?: boolean
   /** Предупреждение покупателю: на карточке, в корзине до оплаты и в сообщении о выдаче. */
   warning?: string
+  /** Пак: id в CATCosmetics и папка превью public/packs/<packId>/. */
+  packId?: string
+  /** Пак: состав для витрины /packs. */
+  contents?: string[]
+  /** Пак: файлы превью в public/packs/<packId>/ (пусто — плейсхолдер). Картинку положить и вписать сюда. */
+  previews?: string[]
+  /** Ограниченный товар: подпись со сроком продажи (без таймеров — просто даты). */
+  limited?: string
+  /** Когти за первую покупку — за штуку товара (только при включённом FLAGS.firstPurchaseBonus). */
+  firstBonus?: number
 }
 
 /// Кто выдаёт строку: game — WiseDelivery на CAT (игрок в сети), proxy — CATDeviceProxy на прокси (разбан).
@@ -46,6 +64,27 @@ export interface CatalogEntry extends StoreProduct {
   deliver: string[]
   /** Кто выдаёт; по умолчанию game. */
   target?: DeliveryTarget
+  /** Продаётся только в окно [from, to) — ISO-время с поясом. Вне окна не показывается, checkout отклоняет. */
+  saleWindow?: { from: string; to: string }
+}
+
+/// Флаги витрины. Включаются правкой здесь и деплоем — env для них нет, чтобы случайный деплой ничего не открыл.
+///   packsEnabled — паки моделей в каталоге и в оформлении;
+///   firstPurchaseBonus — +FIRST_PURCHASE_BONUS_PERCENT% Когтей к первому оплаченному заказу ника.
+///     ВКЛЮЧАТЬ ТОЛЬКО ПОСЛЕ переноса заказов Франкфурта (#1000–1020, scripts/migrate-frankfurt.mjs --apply): «первый ли
+///     заказ» считается по orders базы прода, и без перенесённой истории 15 покупателей Франкфурта получили бы бонус снова.
+export interface StoreFlags {
+  packsEnabled: boolean
+  firstPurchaseBonus: boolean
+}
+/// Объект не заморожен только ради тестов (включают флаг на время); в коде флаги не меняются.
+export const FLAGS: StoreFlags = { packsEnabled: false, firstPurchaseBonus: false }
+export const FIRST_PURCHASE_BONUS_PERCENT = 50
+
+/// now и flags подставляют тесты; в проде — текущее время и FLAGS.
+export interface SaleOptions {
+  now?: Date
+  flags?: StoreFlags
 }
 
 const ROLE_DAYS = 30
@@ -94,6 +133,52 @@ function claws(slug: string, amount: number, bonus: number, price: number, sortO
   }
 }
 
+/// TODO цена — решение владельца (MC-023 4в: пак на сайте за ₸ отдельным товаром, на 35–40% дешевле, чем всё по
+/// отдельности). Это заглушки: пока FLAGS.packsEnabled = false, паки не видны и не продаются.
+export const PACK_PRICES = { newyear: 2990, samruk: 3490 } as const
+
+/// «Новогодний» — ограниченный: с 15.12.2026 по 15.01.2027 включительно по времени Алматы (UTC+5), больше не вернётся.
+export const NEWYEAR_SALE = { from: '2026-12-15T00:00:00+05:00', to: '2027-01-16T00:00:00+05:00' } as const
+
+export const PACK_WARNING = 'Пак выдаётся на ник один раз: если он уже есть, повторная покупка ничего не добавит.'
+
+/// Состав пака — по MC-023 4в (комплект брони + оружие + щит + тотем + шляпа); уточнить, когда модели будут готовы.
+function packContents(title: string): string[] {
+  return [
+    `Броня «${title}»: шлем, нагрудник, поножи, ботинки — на алмазной и незеритовой броне`,
+    `Меч «${title}»`,
+    `Топор «${title}»`,
+    `Булава или копьё «${title}»`,
+    `Щит «${title}»`,
+    `Тотем «${title}»`,
+    `Шляпа «${title}»`,
+  ]
+}
+
+function pack(packId: keyof typeof PACK_PRICES, title: string, sortOrder: number, description: string,
+  extra: { saleWindow?: { from: string; to: string }; limited?: string } = {}): CatalogEntry {
+  return {
+    slug: `pack-${packId}`,
+    name: `Пак «${title}»`,
+    description,
+    type: 'pack',
+    price: PACK_PRICES[packId],
+    currency: 'KZT',
+    sortOrder,
+    icon: 'cosmetics',
+    tone: 'pack',
+    packId,
+    contents: packContents(title),
+    previews: [],
+    // выдача идемпотентна на стороне CATCosmetics — второй экземпляр в одном заказе ничего бы не дал
+    maxQty: 1,
+    warning: PACK_WARNING,
+    ...(extra.limited ? { limited: extra.limited } : {}),
+    ...(extra.saleWindow ? { saleWindow: extra.saleWindow } : {}),
+    deliver: [`cosmetics givepack {nick} ${packId}`],
+  }
+}
+
 export const CATALOG: readonly CatalogEntry[] = [
   role('role-cat', 'Роль CAT', 'cat', 1599, 1, 'cat', 'Косметика сервера (кроме легендарной), тримы на броню, создание клана, 13 наборов китов и 100 Когтей к каждой покупке. 30 дней, повторная покупка продлевает срок.', 100),
   role('role-wise', 'Роль Wise', 'wise', 2599, 2, 'wise', 'Всё, что даёт CAT, плюс легендарная косметика, свой префикс и суффикс, цвет ника, 15 наборов китов и 250 Когтей к каждой покупке. 30 дней, повторная покупка продлевает срок.', 250),
@@ -120,15 +205,79 @@ export const CATALOG: readonly CatalogEntry[] = [
     target: 'proxy',
     deliver: ['unban {nick}'],
   },
+  pack('newyear', 'Новогодний', 30, 'Новогодние модели на броню и всё оружие. Ограниченный пак: продаётся только с 15 декабря по 15 января и больше не вернётся.', {
+    saleWindow: NEWYEAR_SALE, limited: 'Только с 15 декабря 2026 по 15 января 2027',
+  }),
+  pack('samruk', 'Самрук', 31, 'Модели по мотивам Самрука — птицы из казахских легенд: броня, оружие, щит, тотем и шляпа одним набором.'),
 ]
 
-/// Наружу — без шаблонов выдачи и адресата: покупателю они не нужны.
-export function publicProducts(type?: string): StoreProduct[] {
-  return CATALOG.filter((p) => !type || p.type === type).map(({ deliver: _deliver, target: _target, ...pub }) => pub)
+/// Продаётся ли товар сейчас: паки — только при FLAGS.packsEnabled, товар с окном — только внутри окна.
+export function isOnSale(p: CatalogEntry, opts: SaleOptions = {}): boolean {
+  const flags = opts.flags ?? FLAGS
+  if (p.type === 'pack' && !flags.packsEnabled) return false
+  if (p.saleWindow) {
+    const t = (opts.now ?? new Date()).getTime()
+    if (!(t >= Date.parse(p.saleWindow.from) && t < Date.parse(p.saleWindow.to))) return false
+  }
+  return true
 }
 
+/// Когти за первую покупку на одну штуку товара: только пакеты Когтей и только при включённом флаге.
+export function firstBonusPerUnit(p: Pick<CatalogEntry, 'type' | 'amount'>, flags: StoreFlags = FLAGS): number {
+  if (!flags.firstPurchaseBonus || p.type !== 'currency' || !p.amount) return 0
+  return Math.floor((p.amount * FIRST_PURCHASE_BONUS_PERCENT) / 100)
+}
+
+/// Наружу — без шаблонов выдачи, адресата и окна продаж; только то, что продаётся сейчас.
+export function publicProducts(type?: string, opts: SaleOptions = {}): StoreProduct[] {
+  return CATALOG.filter((p) => (!type || p.type === type) && isOnSale(p, opts))
+    .map(({ deliver: _deliver, target: _target, saleWindow: _window, ...pub }) => {
+      const bonus = firstBonusPerUnit(pub, opts.flags)
+      return bonus > 0 ? { ...pub, firstBonus: bonus } : pub
+    })
+}
+
+/// Любой товар каталога, в том числе снятый с продажи: нужен старым заказам без снимка шаблонов.
 export function findProduct(slug: string): CatalogEntry | undefined {
   return CATALOG.find((p) => p.slug === slug)
+}
+
+/// Товар, который можно оформить сейчас (флаги, окно продаж).
+export function findForSale(slug: string, opts: SaleOptions = {}): CatalogEntry | undefined {
+  const p = findProduct(slug)
+  return p && isOnSale(p, opts) ? p : undefined
+}
+
+/// Сообщение получателю подарка: «Магазин » Тебе подарил <ник>: <товар>». Ник дарителя — отдельный текстовый
+/// компонент; весь массив проходит JSON.stringify, поэтому кавычки, обратные слэши и переводы строк в нике
+/// экранируются и не выходят за пределы своего "text". Вдобавок ник проверен NICK_RE в validateCheckout
+/// (без { } — плейсхолдеры WiseDelivery в нём невозможны).
+export function giftTellraw(giver: string, what: string, warning?: string): string {
+  return `tellraw {nick} ${JSON.stringify([
+    { text: 'Магазин » ', color: 'gold' },
+    { text: 'Тебе подарил ', color: 'white' },
+    { text: giver, color: 'yellow' },
+    { text: `: ${what}`, color: 'white' },
+    ...(warning ? [{ text: `\n${warning}`, color: 'red' }] : []),
+  ])}`
+}
+
+/// Шаблоны выдачи строки заказа: обычные, а для подарка — «Тебе подарил …» вместо «Спасибо за поддержку»
+/// (у товаров без благодарности — Когти, паки — сообщение добавляется последней командой). Разбан (proxy) не
+/// меняется: забаненный получатель не на CAT, а прокси выполняет только маркер «unban {nick}».
+function deliverFor(p: CatalogEntry, gift: string | null): string[] {
+  if (!gift || (p.target ?? 'game') !== 'game') return [...p.deliver]
+  const what = p.type === 'rank' ? `${p.name} на ${ROLE_DAYS} дней` : p.name
+  const thanks = giftTellraw(gift, what, p.type === 'rank' ? p.warning : undefined)
+  return [...p.deliver.filter((t) => !t.startsWith('tellraw {nick} ')), thanks]
+}
+
+/// Строки выдачи бонуса первой покупки — дописываются к заказу в markPaid, если он действительно первый.
+export function firstBonusCommands(claws: number): string[] {
+  return [
+    `claws deliver {nick} ${claws} wise-{delivery}`,
+    `tellraw {nick} ${JSON.stringify([{ text: 'Магазин » ', color: 'gold' }, { text: `+${claws} Когтей за первую покупку!`, color: 'white' }])}`,
+  ]
 }
 
 // Ник Java Edition: 3–16 символов, латиница, цифры и подчёркивание.
@@ -147,14 +296,25 @@ export interface CheckoutLine {
 }
 
 export type CheckoutValidation =
-  | { ok: true; nick: string; lines: CheckoutLine[]; total: number }
+  /// gift — ник дарителя (только если заказ — подарок); bonusClaws — Когти за первую покупку, если заказ окажется
+  /// первым оплаченным у ника (только при FLAGS.firstPurchaseBonus и Когтях в корзине). Нет поля — нет значения.
+  | { ok: true; nick: string; lines: CheckoutLine[]; total: number; gift?: string; bonusClaws?: number }
   | { ok: false; message: string }
 
-/// Проверка корзины против каталога: цены и существование товаров — отсюда, не из браузера.
-export function validateCheckout(nick: unknown, items: unknown): CheckoutValidation {
+/// Проверка корзины против каталога: цены, существование и продажа товаров сейчас — отсюда, не из браузера.
+/// opts.gift — ник дарителя: пусто/null — не подарок.
+export function validateCheckout(nick: unknown, items: unknown, opts: SaleOptions & { gift?: unknown } = {}): CheckoutValidation {
   const cleanNick = typeof nick === 'string' ? nick.trim() : ''
   if (!NICK_RE.test(cleanNick)) {
     return { ok: false, message: 'Ник должен быть от 3 до 16 символов: латиница, цифры и _.' }
+  }
+  const giftRaw = opts.gift ?? ''
+  const gift = typeof giftRaw === 'string' ? giftRaw.trim() : null
+  if (gift === null || (gift && !NICK_RE.test(gift))) {
+    return { ok: false, message: 'Ник дарителя должен быть от 3 до 16 символов: латиница, цифры и _.' }
+  }
+  if (gift && gift.toLowerCase() === cleanNick.toLowerCase()) {
+    return { ok: false, message: 'Ник дарителя совпадает с ником получателя — для покупки себе снимите галочку «Это подарок».' }
   }
   if (!Array.isArray(items) || items.length === 0) {
     return { ok: false, message: 'Корзина пуста.' }
@@ -163,7 +323,7 @@ export function validateCheckout(nick: unknown, items: unknown): CheckoutValidat
   for (const item of items as Array<{ slug?: unknown; qty?: unknown }>) {
     const slug = typeof item?.slug === 'string' ? item.slug : ''
     const qty = item?.qty
-    if (!findProduct(slug)) {
+    if (!findForSale(slug, opts)) {
       return { ok: false, message: 'Один из товаров больше не продаётся. Обновите страницу и соберите корзину заново.' }
     }
     if (typeof qty !== 'number' || !Number.isInteger(qty) || qty < 1 || qty > MAX_QTY) {
@@ -184,10 +344,11 @@ export function validateCheckout(nick: unknown, items: unknown): CheckoutValidat
   }
   const lines = [...qtyBySlug].map(([slug, qty]): CheckoutLine => {
     const p = findProduct(slug)!
-    return { slug, qty, name: p.name, price: p.price, deliver: [...p.deliver], target: p.target ?? 'game' }
+    return { slug, qty, name: p.name, price: p.price, deliver: deliverFor(p, gift || null), target: p.target ?? 'game' }
   })
   const total = lines.reduce((sum, l) => sum + l.price * l.qty, 0)
-  return { ok: true, nick: cleanNick, lines, total }
+  const bonusClaws = [...qtyBySlug].reduce((sum, [slug, qty]) => sum + firstBonusPerUnit(findProduct(slug)!, opts.flags) * qty, 0)
+  return { ok: true, nick: cleanNick, lines, total, ...(gift ? { gift } : {}), ...(bonusClaws > 0 ? { bonusClaws } : {}) }
 }
 
 /// Команды выдачи оплаченного заказа: по строке на каждую единицу товара (две роли — два срока,

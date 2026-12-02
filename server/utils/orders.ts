@@ -10,7 +10,7 @@
 ///
 /// У строки выдачи есть адресат (target): game — плагин WiseDelivery на CAT, proxy — CATDeviceProxy на
 /// Velocity-прокси (разбан). Каждый плагин видит и подтверждает только свои строки.
-import { deliveryCommands, type CheckoutLine, type DeliveryTarget } from './catalog'
+import { deliveryCommands, firstBonusCommands, type CheckoutLine, type DeliveryTarget } from './catalog'
 import { notifyAlert } from './discord'
 import { markOpenWorkDirty, noteGameDelivery } from './openWork'
 import { markProxyOpen } from './unbanQueue'
@@ -94,7 +94,13 @@ CREATE TABLE IF NOT EXISTS promo_uses (
 );
 CREATE INDEX IF NOT EXISTS promo_uses_taken ON promo_uses (promo_id, state, hold_until);
 CREATE INDEX IF NOT EXISTS promo_uses_due ON promo_uses (hold_until) WHERE state = 'reserved';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS source TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS gift_from TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS first_bonus_claws INTEGER;
 `
+// MC-023: source — метка ?src= (mc/ds/site), gift_from — ник дарителя, first_bonus_claws — Когти за первую покупку:
+// при оформлении — сколько положено, если заказ окажется первым; при оплате markPaid оставляет число (бонус выдан)
+// или ставит 0 (у ника уже был оплаченный заказ). Все три — только добавление, NULL у старых заказов.
 
 export async function ensureSchema(db: Db): Promise<void> {
   for (const stmt of SCHEMA.split(';').map((s) => s.trim()).filter(Boolean)) await db.query(stmt)
@@ -107,16 +113,32 @@ export type Provider = 'robokassa' | 'kaspipos'
 /// Снимок промокода в заказе: код хранится строкой, чтобы заказ и уведомление показывали его и после выключения.
 export interface OrderPromo { promoId: number; code: string; subtotal: number; discount: number }
 
+/// Необязательные сведения о заказе (MC-023): источник, даритель, Когти за первую покупку (если заказ окажется первым).
+export interface OrderMeta { source?: string | null; giftFrom?: string | null; firstBonusClaws?: number | null }
+
 /// Новый заказ. token — секрет страницы ожидания оплаты (номер заказа последовательный, по нему одному статус не отдаём).
 /// totalKzt — сумма к оплате (после скидки, если есть promo): её же выставляет счёт и сверяет markPaid.
 export async function createOrder(db: Db, nick: string, lines: readonly CheckoutLine[], totalKzt: number, isTest: boolean,
-  provider: Provider = 'robokassa', phoneHash: string | null = null, promo: OrderPromo | null = null): Promise<{ invId: number; token: string }> {
+  provider: Provider = 'robokassa', phoneHash: string | null = null, promo: OrderPromo | null = null, meta: OrderMeta = {}): Promise<{ invId: number; token: string }> {
   const rows = await db.query<{ inv_id: number; public_token: string }>(
-    `INSERT INTO orders (nick, items, amount_kzt, is_test, provider, phone_hash, promo_id, promo_code, subtotal_kzt, discount_kzt)
-     VALUES ($1, $2::jsonb, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING inv_id, public_token::text AS public_token`,
-    [nick, JSON.stringify(lines), totalKzt, isTest, provider, phoneHash, promo?.promoId ?? null, promo?.code ?? null, promo?.subtotal ?? null, promo?.discount ?? null],
+    `INSERT INTO orders (nick, items, amount_kzt, is_test, provider, phone_hash, promo_id, promo_code, subtotal_kzt, discount_kzt,
+       source, gift_from, first_bonus_claws)
+     VALUES ($1, $2::jsonb, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING inv_id, public_token::text AS public_token`,
+    [nick, JSON.stringify(lines), totalKzt, isTest, provider, phoneHash, promo?.promoId ?? null, promo?.code ?? null, promo?.subtotal ?? null, promo?.discount ?? null,
+      meta.source ?? null, meta.giftFrom ?? null, meta.firstBonusClaws && meta.firstBonusClaws > 0 ? meta.firstBonusClaws : null],
   )
   return { invId: Number(rows[0]!.inv_id), token: rows[0]!.public_token }
+}
+
+/// Был ли у ника (без учёта регистра) оплаченный заказ — для бонуса первой покупки. Возвращённые тоже считаются
+/// (иначе «купил — вернул — купил снова» давал бы бонус повторно), тестовые — нет. Зовётся только из checkout,
+/// когда база и так читается; окончательно решает markPaid под блокировкой ника.
+export async function nickHasPaidOrder(db: Db, nick: string, exceptInvId = 0): Promise<boolean> {
+  const rows = await db.query(
+    `SELECT 1 FROM orders WHERE lower(nick) = lower($1) AND inv_id <> $2 AND status IN ('paid', 'refunded') AND NOT is_test LIMIT 1`,
+    [nick, exceptInvId],
+  )
+  return rows.length > 0
 }
 
 /// Заказ с промокодом — одной транзакцией: строка кода блокируется (FOR UPDATE), ограничения и скидка
@@ -124,10 +146,10 @@ export async function createOrder(db: Db, nick: string, lines: readonly Checkout
 /// Сбой на любом шаге откатывает всё — заказа без резерва или резерва без заказа не бывает.
 /// Код не подошёл — PromoError (заказ не создаётся, счёт не выставляется).
 export async function createOrderWithPromo(db: Db, nick: string, lines: readonly CheckoutLine[], isTest: boolean,
-  provider: Provider, phoneHash: string | null, code: string): Promise<{ invId: number; token: string; total: number } & OrderPromo> {
+  provider: Provider, phoneHash: string | null, code: string, meta: OrderMeta = {}): Promise<{ invId: number; token: string; total: number } & OrderPromo> {
   return db.tx(async (q) => {
     const p = await checkPromo(q, code, lines, true)
-    const order = await createOrder(q, nick, lines, p.total, isTest, provider, phoneHash, p)
+    const order = await createOrder(q, nick, lines, p.total, isTest, provider, phoneHash, p, meta)
     await reservePromoUse(q, p.promoId, order.invId)
     return { ...order, promoId: p.promoId, code: p.code, subtotal: p.subtotal, discount: p.discount, total: p.total }
   })
@@ -292,8 +314,8 @@ export async function markPaid(db: Db, invId: number, outSum: string, raw: Recor
   let proxyLines = false
   let gameNick: string | null = null
   const result = await db.tx<PaidResult>(async (q) => {
-    const rows = await q.query<{ nick: string; items: unknown; amount_kzt: string; status: string; is_test: boolean; provider: string }>(
-      'SELECT nick, items, amount_kzt, status, is_test, provider FROM orders WHERE inv_id = $1 FOR UPDATE',
+    const rows = await q.query<{ nick: string; items: unknown; amount_kzt: string; status: string; is_test: boolean; provider: string; first_bonus_claws: number | null }>(
+      'SELECT nick, items, amount_kzt, status, is_test, provider, first_bonus_claws FROM orders WHERE inv_id = $1 FOR UPDATE',
       [invId],
     )
     const order = rows[0]
@@ -308,9 +330,17 @@ export async function markPaid(db: Db, invId: number, outSum: string, raw: Recor
     // тестовый заказ или тестовая (песочная) оплата — без выдачи
     // isTest (если передан) — решение платёжного сервиса об этой оплате; иначе — флаг заказа
     const test = opts.isTest ?? (order.is_test || Boolean(opts.forceTest))
+    const bonus = Number(order.first_bonus_claws ?? 0)
+    // тестовая оплата бонус не получает и первой покупкой не считается
+    if (bonus > 0 && test) await q.query('UPDATE orders SET first_bonus_claws = 0 WHERE inv_id = $1', [invId])
     if (test && !opts.allowTestDelivery) return 'paid_test'
     const lines = (typeof order.items === 'string' ? JSON.parse(order.items) : order.items) as CheckoutLine[]
-    for (const cmd of deliveryCommands(lines)) {
+    const cmds = deliveryCommands(lines)
+    if (bonus > 0 && !test && await grantFirstBonus(q, invId, order.nick)) {
+      let lineNo = cmds.length
+      for (const template of firstBonusCommands(bonus)) cmds.push({ lineNo: ++lineNo, template, target: 'game' })
+    }
+    for (const cmd of cmds) {
       await q.query(
         'INSERT INTO deliveries (inv_id, line_no, nick, command, target) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (inv_id, line_no) DO NOTHING',
         [invId, cmd.lineNo, order.nick, cmd.template, cmd.target],
@@ -334,10 +364,38 @@ export async function markPaid(db: Db, invId: number, outSum: string, raw: Recor
   return result
 }
 
+/// Бонус первой покупки (внутри транзакции markPaid, заказ уже помечен paid): выдаётся, только если у ника нет другого
+/// оплаченного или возвращённого нетестового заказа. Рекомендательная блокировка по нику до конца транзакции:
+/// две одновременные оплаты первых заказов одного ника проверяются по очереди, и вторая уже видит первую
+/// оплаченной (READ COMMITTED — каждый запрос видит закоммиченное к его началу). Не первый — first_bonus_claws = 0.
+async function grantFirstBonus(q: Db, invId: number, nick: string): Promise<boolean> {
+  await q.query(`SELECT pg_advisory_xact_lock(hashtext('wise-first-bonus:' || lower($1)))`, [nick])
+  if (await nickHasPaidOrder(q, nick, invId)) {
+    await q.query('UPDATE orders SET first_bonus_claws = 0 WHERE inv_id = $1', [invId])
+    return false
+  }
+  return true
+}
+
+/// Сведения о заказе для объявления WiseDelivery «<ник> поддержал сервер — <товары>» (MC-023, этап 2).
+/// announce — только у последней строки game заказа и только если все ОСТАЛЬНЫЕ строки game заказа уже done или
+/// выдаются этой же партией (плагин добавочно не объявляет, если строка заказа в партии не выдалась). Упавшая
+/// (failed) или зависшая в чужом захвате строка объявление блокирует: givepack упал — ложного «поддержал» не будет.
+/// gift — только признак подарка: ник дарителя не подтверждён и в публичный чат не идёт (он есть лишь в личном
+/// tellraw получателю).
+export interface DeliveryOrderInfo {
+  invId: number
+  announce: boolean
+  products: Array<{ slug: string; name: string; qty: number }>
+  gift: boolean
+}
+
 export interface PendingDelivery {
   id: string
   nick: string
   command: string
+  /// у строк из claimPending есть всегда; в старых тестах и моках может не быть
+  order?: DeliveryOrderInfo
 }
 
 /// Отдать плагину партию выдачи для игроков В СЕТИ (online — их ники от плагина): сначала вернуть в очередь
@@ -347,13 +405,14 @@ export interface PendingDelivery {
 export async function claimPending(db: Db, limit: number, online: readonly string[]): Promise<PendingDelivery[]> {
   const nicks = [...new Set(online.map((n) => n.toLowerCase()))]
   if (!nicks.length) return []
-  return db.tx(async (q) => {
+  const rows = await db.tx(async (q) => {
     await q.query(
       `UPDATE deliveries SET status = 'pending', claimed_at = NULL
         WHERE target = 'game' AND status = 'claimed' AND claimed_at < now() - make_interval(secs => $1)`,
       [CLAIM_TIMEOUT_SECONDS],
     )
-    return q.query<PendingDelivery>(
+    // заодно — сведения о заказе для объявления в чат (тем же запросом: лишнего обращения к базе нет)
+    return q.query<{ id: string; nick: string; command: string; inv_id: number; announce: boolean; items: unknown; gift: boolean }>(
       `WITH picked AS (
          SELECT id FROM deliveries
           WHERE status = 'pending' AND target = 'game' AND lower(nick) = ANY($2::text[])
@@ -363,10 +422,31 @@ export async function claimPending(db: Db, limit: number, online: readonly strin
            FROM picked WHERE d.id = picked.id
          RETURNING d.id, d.nick, d.command, d.inv_id, d.line_no
        )
-       SELECT id::text AS id, nick, command FROM claimed ORDER BY inv_id, line_no`,
+       SELECT c.id::text AS id, c.nick, c.command, c.inv_id, o.items, o.gift_from IS NOT NULL AS gift,
+              -- подзапросы видят строки до UPDATE этого же запроса: захваченные сейчас ещё pending — их исключаем по id
+              c.line_no = (SELECT max(d2.line_no) FROM deliveries d2 WHERE d2.inv_id = c.inv_id AND d2.target = 'game')
+              AND NOT EXISTS (SELECT 1 FROM deliveries d3 WHERE d3.inv_id = c.inv_id AND d3.target = 'game'
+                                AND d3.status <> 'done' AND d3.id NOT IN (SELECT id FROM claimed)) AS announce
+         FROM claimed c JOIN orders o ON o.inv_id = c.inv_id
+        ORDER BY c.inv_id, c.line_no`,
       [Math.max(1, Math.min(limit, 50)), nicks],
     )
   })
+  return rows.map((r) => ({ id: r.id, nick: r.nick, command: r.command, order: orderInfo(r) }))
+}
+
+function orderInfo(r: { inv_id: number; announce: boolean; items: unknown; gift: boolean }): DeliveryOrderInfo {
+  let products: DeliveryOrderInfo['products'] = []
+  try {
+    const items = (typeof r.items === 'string' ? JSON.parse(r.items) : r.items) as Array<Partial<CheckoutLine>>
+    if (Array.isArray(items)) {
+      products = items.filter((l) => typeof l?.slug === 'string' && typeof l.name === 'string')
+        .map((l) => ({ slug: l.slug!, name: l.name!, qty: Number.isInteger(l.qty) && l.qty! > 0 ? l.qty! : 1 }))
+    }
+  } catch {
+    // испорченный снимок товаров не должен мешать выдаче — объявления просто не будет
+  }
+  return { invId: Number(r.inv_id), announce: Boolean(r.announce), products, gift: Boolean(r.gift) }
 }
 
 export interface ConfirmedRow {

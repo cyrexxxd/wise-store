@@ -4,13 +4,21 @@
 // Выдачу делает плагин WiseDelivery. Оплата картой (Robokassa) на сервере осталась, но в корзине скрыта — магазин не активирован.
 // Промокод (WEB-005): скидку считает только сервер — превью через /api/promocodes/validate, при оформлении /api/checkout
 // пересчитывает всё заново. Код, который не прошёл проверку, оплату блокирует: по полной цене — только после «Убрать».
-import { canIncreaseQty, cartKey, normalizePromoInput, soloConflict, useCart } from '~/composables/useCart'
-import { formatKzt } from '~/utils/formatPrice'
+// MC-023: «Это подарок» + ник дарителя (получатель увидит «Тебе подарил …»), бонус первой покупки (показ — по каталогу,
+// решает сервер), метка источника ?src= (app/utils/source.ts) уходит в заказ и стирается после оформления.
+import { canIncreaseQty, cartFirstBonus, cartKey, giftError, normalizePromoInput, soloConflict, useCart } from '~/composables/useCart'
+import { formatKzt, formatPrice } from '~/utils/formatPrice'
+import { clearStoredSource, readStoredSource } from '~/utils/source'
 
-const { items, nick, isOpen, count, promoInput, promoPreview, promo, payable, changeQty, remove, close } = useCart()
+const { items, nick, isOpen, count, promoInput, promoPreview, promo, payable, giftOn, giftFrom, changeQty, remove, close } = useCart()
 
 // способы оплаты, подключённые на сервере; в корзине сейчас только Kaspi
-const { data: methods } = useFetch<{ kaspi: boolean; card: boolean }>('/api/checkout/methods', { key: 'checkout-methods', server: false })
+const { data: methods } = useFetch<{ kaspi: boolean; card: boolean; firstPurchaseBonus?: boolean }>('/api/checkout/methods', { key: 'checkout-methods', server: false })
+// «+N Когтей за первую покупку» — только если бонус сейчас включён на сервере
+const firstBonus = computed(() => (methods.value?.firstPurchaseBonus ? cartFirstBonus(items.value) : 0))
+const giftProblem = computed(() => giftError(giftOn.value, giftFrom.value, nick.value))
+// подсказку под полем дарителя показываем, когда что-то введено (пустое поле — просто блок кнопки)
+const giftHint = computed(() => (giftOn.value && giftFrom.value.trim() ? giftProblem.value : null))
 const method = 'kaspi' as const
 // номер Kaspi: 10 цифр после «+7» (747 131 14 61); точную проверку делает сервер (normalizeKzPhone)
 const phone = ref('')
@@ -114,12 +122,13 @@ const nickOk = computed(() => nick.value.trim().length > 0)
 const soloError = computed(() => soloConflict(items.value))
 const cartWarnings = computed(() => [...new Set(items.value.map((i) => i.warning).filter((w): w is string => !!w))])
 const canSubmit = computed(() => items.value.length > 0 && nickOk.value && methodReady.value && phoneOk.value
-  && !soloError.value && !promoPending.value && !promoChecking.value && !isSubmitting.value)
+  && !soloError.value && !giftProblem.value && !promoPending.value && !promoChecking.value && !isSubmitting.value)
 const payLabel = computed(() => {
   if (isSubmitting.value) return 'Оформляем…'
   if (soloError.value) return 'Уберите другие товары'
   if (!methodReady.value) return 'Оплата временно недоступна'
-  if (!nickOk.value) return 'Укажите ник в игре'
+  if (!nickOk.value) return giftOn.value ? 'Укажите ник получателя' : 'Укажите ник в игре'
+  if (giftProblem.value) return 'Укажите свой ник — от кого подарок'
   if (!phoneOk.value) return 'Укажите номер Kaspi'
   if (promoChecking.value) return 'Проверяем промокод…'
   if (promoPending.value) return 'Примените или уберите промокод'
@@ -140,10 +149,13 @@ async function submitOrder() {
       method: 'POST',
       body: {
         nick: nick.value.trim(), items: items.value.map((i) => ({ slug: i.slug, qty: i.qty })), method, phone: `+7${phone.value}`,
-        promo: promo.value?.code,
+        promo: promo.value?.code, source: readStoredSource() ?? undefined, gift: giftOn.value ? giftFrom.value.trim() : undefined,
       },
     })
     if (res.pay) {
+      // источник засчитан этому заказу; следующий заказ считается заново
+      clearStoredSource()
+      giftOn.value = false
       // код уже занял место за этим заказом — в следующую корзину он сам не переносится
       removePromo()
       close()
@@ -235,7 +247,7 @@ onBeforeUnmount(() => {
 
       <div class="modal-foot">
         <div class="nick-field">
-          <label for="nick">Ник в игре</label>
+          <label for="nick">{{ giftOn ? 'Ник получателя' : 'Ник в игре' }}</label>
           <input
             id="nick"
             v-model="nick"
@@ -244,6 +256,24 @@ onBeforeUnmount(() => {
             spellcheck="false"
             placeholder="Например, Notch"
           >
+        </div>
+        <label class="gift-check">
+          <input v-model="giftOn" type="checkbox">
+          <span>Это подарок — получатель увидит, от кого он</span>
+        </label>
+        <div v-if="giftOn" class="nick-field">
+          <label for="gift-from">От кого (твой ник)</label>
+          <input
+            id="gift-from"
+            v-model="giftFrom"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            maxlength="16"
+            placeholder="Например, Steve"
+            :class="{ bad: giftHint }"
+          >
+          <small v-if="giftHint" class="gift-hint">{{ giftHint }}</small>
         </div>
         <div class="pay-methods">
           <div class="pm kaspi on">
@@ -303,6 +333,10 @@ onBeforeUnmount(() => {
             <div class="disc"><span class="k">Скидка ({{ promo.code }})</span><span class="v">−{{ formatKzt(promo.discount) }}</span></div>
           </template>
           <div class="grand"><span class="k">К оплате</span><span class="v">{{ formatKzt(payable) }}</span></div>
+          <div v-if="firstBonus > 0" class="first-bonus">
+            <span class="k">+{{ formatPrice(firstBonus) }} Когтей за первую покупку</span>
+          </div>
+          <small v-if="firstBonus > 0" class="first-bonus-note">Если на этот ник ещё не было покупок — придут вместе с заказом.</small>
         </div>
         <p v-for="w in cartWarnings" :key="w" class="cart-warning">{{ w }}</p>
         <p v-if="soloError" class="cart-error">{{ soloError }}</p>

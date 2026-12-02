@@ -5,7 +5,10 @@ import { defineConfig } from 'vitest/config'
 // отдельным nuxt-окружением — не настроено, витрина пока не даёт для этого нетривиальной логики.
 export default defineConfig({
   test: {
-    include: ['app/**/*.test.ts', 'server/**/*.test.ts'],
+    // scripts/*.test.mjs — разовые скрипты обслуживания базы (перенос, отчёт), проверяются на PGlite
+    include: ['app/**/*.test.ts', 'server/**/*.test.ts', 'scripts/**/*.test.mjs'],
+    // beforeEach с PGlite (Postgres в WASM) при параллельном прогоне 25 файлов не укладывался в 10 с по умолчанию
+    hookTimeout: 30_000,
   },
   resolve: {
     alias: {

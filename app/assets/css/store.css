@@ -505,6 +505,14 @@
   .promo-row .btn { flex: none; }
   .nick-field .promo-error { color: var(--red); }
   .totals .disc .v { color: var(--green); }
+  /* подарок (MC-023): галочка под ником и поле «от кого» */
+  .gift-check { display: flex; align-items: center; gap: 10px; font-size: .86rem; color: var(--ink); cursor: pointer; }
+  .gift-check input { width: 18px; height: 18px; margin: 0; flex: none; accent-color: var(--accent); }
+  .nick-field input.bad { border-color: var(--red); }
+  .nick-field .gift-hint { color: var(--red); }
+  /* бонус первой покупки: строка под «К оплате» */
+  .totals .first-bonus .k { color: var(--green); font-size: .84rem; }
+  .totals .first-bonus-note { font-size: .74rem; color: var(--muted); }
 
   /* ================= корзина (модалка) ================= */
 

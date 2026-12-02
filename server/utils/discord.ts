@@ -39,12 +39,17 @@ const kzt = (n: number) => `${new Intl.NumberFormat('ru-RU').format(n).replace(/
 
 /// amountKzt — оплаченная сумма (после скидки). Промокод (WEB-005) — отдельным звеном: код и размер скидки;
 /// код создаёт только админка ([A-Z0-9_-]), в обратных кавычках он безопасен.
+/// MC-023: giftFrom — даритель (ник по NICK_RE), firstBonus — выданные Когти за первую покупку, source — метка
+/// источника из белого списка (mc/ds/site). Всё это в конце строки и только если есть.
 export function formatPaid(o: { invId: number; nick: string; items: CheckoutLine[]; amountKzt: number; provider: string; isTest: boolean;
-  promoCode?: string | null; discountKzt?: number | null }): string {
+  promoCode?: string | null; discountKzt?: number | null; giftFrom?: string | null; firstBonus?: number | null; source?: string | null }): string {
   const what = o.items.map((l) => (l.qty > 1 ? `${l.name} ×${l.qty}` : l.name)).join(', ')
   const via = o.provider === 'kaspipos' ? 'Kaspi' : o.provider === 'robokassa' ? 'Robokassa' : o.provider
   const promo = o.promoCode ? ` · 🏷️ \`${o.promoCode}\` −${kzt(o.discountKzt ?? 0)}` : ''
-  return `💰 **#${o.invId}** · \`${o.nick}\` · ${what} · **${kzt(o.amountKzt)}**${promo} · ${via}${o.isTest ? ' · ТЕСТ' : ''}`
+  const gift = o.giftFrom ? ` · 🎁 от \`${o.giftFrom}\`` : ''
+  const bonus = o.firstBonus && o.firstBonus > 0 ? ` · ⭐ +${o.firstBonus} Когтей за первую покупку` : ''
+  const source = o.source ? ` · 📍 ${o.source}` : ''
+  return `💰 **#${o.invId}** · \`${o.nick}\` · ${what} · **${kzt(o.amountKzt)}**${promo} · ${via}${o.isTest ? ' · ТЕСТ' : ''}${gift}${bonus}${source}`
 }
 
 /// Уведомление об оплаченном заказе: ник, товары, сумма и промокод берутся из БД.
@@ -52,14 +57,16 @@ export async function notifyOrderPaid(db: Db, invId: number): Promise<void> {
   if (!webhookUrl()) return
   try {
     const rows = await db.query<{ nick: string; items: unknown; amount_kzt: string; provider: string; is_test: boolean;
-      promo_code: string | null; discount_kzt: string | null }>(
-      'SELECT nick, items, amount_kzt, provider, is_test, promo_code, discount_kzt FROM orders WHERE inv_id = $1', [invId])
+      promo_code: string | null; discount_kzt: string | null; gift_from: string | null; first_bonus_claws: number | null; source: string | null }>(
+      `SELECT nick, items, amount_kzt, provider, is_test, promo_code, discount_kzt, gift_from, first_bonus_claws, source
+         FROM orders WHERE inv_id = $1`, [invId])
     const r = rows[0]
     if (!r) return
     const items = (typeof r.items === 'string' ? JSON.parse(r.items) : r.items) as CheckoutLine[]
     await notifyDiscord(formatPaid({
       invId, nick: r.nick, items, amountKzt: Number(r.amount_kzt), provider: r.provider, isTest: r.is_test,
       promoCode: r.promo_code, discountKzt: r.discount_kzt === null ? null : Number(r.discount_kzt),
+      giftFrom: r.gift_from, firstBonus: r.first_bonus_claws, source: r.source,
     }))
   } catch (e) {
     console.warn(`[discord] заказ ${invId}: ${e instanceof Error ? e.message : String(e)}`)

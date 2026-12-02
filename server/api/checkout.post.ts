@@ -7,22 +7,26 @@
 /// Код не подошёл (истёк, исчерпан, не к этим товарам) — 409 { message, promo: true }, заказа и счёта нет:
 /// по полной цене молча не выставляем — покупатель убирает код в корзине и оформляет заново.
 /// Разбан — только на забаненный ник: по списку банов от CATDeviceProxy в памяти (banList.ts), до заказа и счёта.
+/// MC-023: source — метка ?src= (белый список, иначе null); gift — ник дарителя («Это подарок»); бонус первой
+/// покупки — при FLAGS.firstPurchaseBonus и Когтях в корзине: здесь только предварительная проверка (база в этот
+/// момент и так читается), окончательно — markPaid под блокировкой ника.
 import { nickBanState } from '../utils/banList'
 import { needsBanCheck, validateCheckout } from '../utils/catalog'
 import { notifyDbDown } from '../utils/discord'
 import { createRemoteInvoice, invoiceDescription, KaspiPosError, kaspiUserMessage } from '../utils/kaspipos'
 import { markOpenWorkDirty } from '../utils/openWork'
-import { createOrder, createOrderWithPromo, kaspiInvoicesToday, openKaspiInvoicesForPhone, setProviderRef, setProviderStatus, type Db, type Provider } from '../utils/orders'
+import { createOrder, createOrderWithPromo, kaspiInvoicesToday, nickHasPaidOrder, openKaspiInvoicesForPhone, setProviderRef, setProviderStatus, type Db, type OrderMeta, type Provider } from '../utils/orders'
 import { normalizeKzPhone, phoneHash } from '../utils/phone'
 import { normalizePromoCode, PROMO_MESSAGES, PromoError } from '../utils/promocodes'
 import { allowRequest } from '../utils/rateLimit'
 import { paymentUrl } from '../utils/robokassa'
+import { normalizeSource } from '../utils/source'
 
 /// Не больше стольких неоплаченных счетов Kaspi на один номер: чужому человеку не завалить push-ами.
 const MAX_OPEN_PER_PHONE = 2
 
 export default defineEventHandler(async (event) => {
-  const body = await readBody<{ nick?: unknown; items?: unknown; method?: unknown; phone?: unknown; promo?: unknown }>(event)
+  const body = await readBody<{ nick?: unknown; items?: unknown; method?: unknown; phone?: unknown; promo?: unknown; source?: unknown; gift?: unknown }>(event)
   const method = body?.method === 'kaspi' ? 'kaspi' : 'card'
   const robokassa = method === 'card' ? useRobokassa() : null
   const kaspipos = method === 'kaspi' && !kaspiPosDead() ? useKaspiPos() : null
@@ -35,7 +39,7 @@ export default defineEventHandler(async (event) => {
   if (!allowRequest(clientIp(event), 10, 60_000)) {
     throw createError({ statusCode: 429, data: { message: 'Слишком много попыток. Подождите минуту.' } })
   }
-  const checked = validateCheckout(body?.nick, body?.items)
+  const checked = validateCheckout(body?.nick, body?.items, { gift: body?.gift })
   if (!checked.ok) throw createError({ statusCode: 400, data: { message: checked.message } })
   if (needsBanCheck(checked.lines)) {
     const ban = nickBanState(checked.nick)
@@ -65,11 +69,20 @@ export default defineEventHandler(async (event) => {
 
   // суженный (ok: true) результат проверки — во вложенную функцию сужение по checked.ok не переходит
   const cart = checked
+  const meta: OrderMeta = { source: normalizeSource(body?.source), giftFrom: cart.gift ?? null }
+  if (cart.bonusClaws) {
+    try {
+      // уже был оплаченный заказ — бонуса нет; ошибка чтения — бонус не обещаем, заказ всё равно оформляется
+      if (!(await nickHasPaidOrder(db, cart.nick))) meta.firstBonusClaws = cart.bonusClaws
+    } catch (error) {
+      console.warn('[checkout] проверка первой покупки не удалась', error instanceof Error ? error.message : error)
+    }
+  }
   /// Заказ на сумму к оплате: без кода — по каталогу, с кодом — в транзакции с резервом использования.
   async function newOrder(isTest: boolean, provider: Provider, hash: string | null): Promise<{ invId: number; token: string; total: number }> {
     try {
-      if (!promoCode) return { ...(await createOrder(db, cart.nick, cart.lines, cart.total, isTest, provider, hash)), total: cart.total }
-      return await createOrderWithPromo(db, cart.nick, cart.lines, isTest, provider, hash, promoCode)
+      if (!promoCode) return { ...(await createOrder(db, cart.nick, cart.lines, cart.total, isTest, provider, hash, null, meta)), total: cart.total }
+      return await createOrderWithPromo(db, cart.nick, cart.lines, isTest, provider, hash, promoCode, meta)
     } catch (error) {
       if (error instanceof PromoError) throw createError({ statusCode: 409, data: { message: error.message, promo: true } })
       console.error('[checkout] заказ не создан', error)

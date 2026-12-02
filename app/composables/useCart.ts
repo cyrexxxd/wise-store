@@ -15,8 +15,10 @@ export interface CartItem {
   maxQty?: number
   /// только отдельным заказом (разбан): вместе с другими товарами оформить нельзя
   solo?: boolean
-  /// предупреждение до оплаты (роль Event)
+  /// предупреждение до оплаты (роль Event, паки)
   warning?: string
+  /// Когти за первую покупку на штуку — из каталога (только при включённом бонусе); итог решает сервер
+  firstBonus?: number
 }
 
 // v2: цены в тенге и свои slug товаров (v1 — рубли и id EasyDonate, такие корзины не восстанавливаем)
@@ -35,7 +37,8 @@ function isCartItem(value: unknown): value is CartItem {
     v.qty > 0 &&
     (v.maxQty === undefined || (typeof v.maxQty === 'number' && v.maxQty > 0)) &&
     (v.solo === undefined || typeof v.solo === 'boolean') &&
-    (v.warning === undefined || typeof v.warning === 'string')
+    (v.warning === undefined || typeof v.warning === 'string') &&
+    (v.firstBonus === undefined || (typeof v.firstBonus === 'number' && v.firstBonus >= 0))
   )
 }
 
@@ -61,7 +64,7 @@ export function parseCartItems(raw: string | null): CartItem[] {
 export function addCartItem(items: readonly CartItem[], item: Omit<CartItem, 'qty'>): CartItem[] {
   const existing = items.find((i) => i.slug === item.slug)
   if (existing) {
-    return items.map((i) => (i.slug === item.slug ? { ...i, maxQty: item.maxQty, solo: item.solo, warning: item.warning, qty: capQty(item, i.qty + 1) } : i))
+    return items.map((i) => (i.slug === item.slug ? { ...i, maxQty: item.maxQty, solo: item.solo, warning: item.warning, firstBonus: item.firstBonus, qty: capQty(item, i.qty + 1) } : i))
   }
   return [...items, { ...item, qty: 1 }]
 }
@@ -94,6 +97,25 @@ export function cartItemCount(items: readonly CartItem[]): number {
 
 export function cartTotal(items: readonly CartItem[]): number {
   return items.reduce((sum, i) => sum + i.price * i.qty, 0)
+}
+
+/// Когти за первую покупку для показа в корзине: сумма значений с сервера (каталог) по количеству. Выдаст ли их
+/// заказ, решает сервер — только если на этот ник ещё не было оплаченных заказов.
+export function cartFirstBonus(items: readonly Pick<CartItem, 'qty' | 'firstBonus'>[]): number {
+  return items.reduce((sum, i) => sum + (i.firstBonus ?? 0) * i.qty, 0)
+}
+
+// тот же формат ника, что проверяет сервер (NICK_RE в server/utils/catalog.ts)
+const NICK_RE = /^[A-Za-z0-9_]{3,16}$/
+
+/// Подарок: ник дарителя. null — всё в порядке (или это не подарок); иначе текст для покупателя — те же правила,
+/// что на сервере, сервер проверит ещё раз.
+export function giftError(gift: boolean, giver: string, recipient: string): string | null {
+  if (!gift) return null
+  const g = giver.trim()
+  if (!NICK_RE.test(g)) return 'Ник дарителя — от 3 до 16 символов: латиница, цифры и _.'
+  if (g.toLowerCase() === recipient.trim().toLowerCase()) return 'Это ваш же ник — для покупки себе снимите галочку «Это подарок».'
+  return null
 }
 
 /// Промокод (WEB-005). Превью — ответ сервера (/api/promocodes/validate) для конкретного состава корзины:
@@ -135,6 +157,9 @@ export function useCart() {
   // промокод не сохраняется в localStorage: превью действует только в этой сессии и для этой корзины
   const promoInput = useState<string>('cart-promo-input', () => '')
   const promoPreview = useState<PromoPreview | null>('cart-promo-preview', () => null)
+  // подарок: галочка и ник дарителя — только на эту сессию, как и промокод (в localStorage не пишутся)
+  const giftOn = useState<boolean>('cart-gift-on', () => false)
+  const giftFrom = useState<string>('cart-gift-from', () => '')
 
   const count = computed(() => cartItemCount(items.value))
   const total = computed(() => cartTotal(items.value))
@@ -158,5 +183,5 @@ export function useCart() {
     isOpen.value = false
   }
 
-  return { items, nick, isOpen, count, total, promoInput, promoPreview, promo, payable, add, changeQty, remove, open, close }
+  return { items, nick, isOpen, count, total, promoInput, promoPreview, promo, payable, giftOn, giftFrom, add, changeQty, remove, open, close }
 }

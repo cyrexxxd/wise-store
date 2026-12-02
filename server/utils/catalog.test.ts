@@ -18,7 +18,8 @@ describe('catalog', () => {
 
   it('only uses commands the WiseDelivery allowlist permits (game lines)', () => {
     for (const p of CATALOG.filter((x) => (x.target ?? 'game') === 'game')) {
-      for (const t of p.deliver) expect(t).toMatch(/^(lp user \{nick\} parent addtemp [a-z]+ 30d accumulate|claws deliver \{nick\} \d+ wise-\{delivery\}$|tellraw \{nick\} )/)
+      // паки (MC-023 4в): на сервере в allowed-commands нужен префикс «cosmetics givepack {nick} »
+      for (const t of p.deliver) expect(t).toMatch(/^(lp user \{nick\} parent addtemp [a-z]+ 30d accumulate|claws deliver \{nick\} \d+ wise-\{delivery\}$|tellraw \{nick\} |cosmetics givepack \{nick\} [a-z0-9_]+$)/)
     }
   })
 })

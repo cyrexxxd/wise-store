@@ -26,8 +26,16 @@ export interface PublicProduct {
   maxQty?: number
   /** Только отдельным заказом (разбан). */
   solo?: boolean
-  /** Предупреждение покупателю (роль Event). */
+  /** Предупреждение покупателю (роль Event, паки). */
   warning?: string
+  /** Пак моделей: id (папка превью public/packs/<packId>/), состав, файлы превью. */
+  packId?: string
+  contents?: string[]
+  previews?: string[]
+  /** Ограниченный товар: подпись со сроком продажи. */
+  limited?: string
+  /** Когти за первую покупку на штуку (сервер присылает только при включённом бонусе). */
+  firstBonus?: number
 }
 
 /// Роль Event — не ступень лестницы CAT → Wise → Premium: в таблице сравнения и на главной её нет.
@@ -37,6 +45,7 @@ export const PRODUCT_TYPE = {
   Rank: 'rank',
   Currency: 'currency',
   Unban: 'unban',
+  Pack: 'pack',
 } as const
 
 export function sortByOrder<T extends { sortOrder: number }>(list: readonly T[]): T[] {

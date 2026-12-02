@@ -2,16 +2,20 @@
 // Сайдбар (WEB-004, как store.pvphq.com): лого, карточка «Меню» с разделами и кнопка корзины.
 // Меньше 900px — верхняя панель: меню раскрывается кнопкой и закрывается при переходе на другую страницу.
 // Входа по нику нет: покупка оформляется на ник, введённый в корзине.
+import { PRODUCT_TYPE, useCatalogProductsByType } from '~/composables/useCatalogApi'
 import { useCart } from '~/composables/useCart'
 
 const route = useRoute()
-const links = [
+// «Паки» — только когда сервер их продаёт (флаг packsEnabled и окно продаж): иначе пункт вёл бы на пустую страницу
+const { products: packs } = useCatalogProductsByType(PRODUCT_TYPE.Pack)
+const links = computed(() => [
   { to: '/roles', title: 'Роли', icon: 'crown_premium' },
   { to: '/currency', title: 'Когти', icon: 'claws_4' },
+  ...(packs.value.length ? [{ to: '/packs', title: 'Паки', icon: 'cosmetics' }] : []),
   { to: '/crates', title: 'Кейсы', icon: 'crate' },
   { to: '/cosmetics', title: 'Косметика', icon: 'cosmetics' },
   { to: '/unban', title: 'Разбан', icon: 'key_cosmetic' },
-]
+])
 const { count, open } = useCart()
 
 const menuOpen = ref(false)
