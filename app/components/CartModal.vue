@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // Модалка корзины. "Перейти к оплате" отправляет ник, состав корзины и способ оплаты на /api/checkout.
-// Kaspi (напрямую от кассира Kaspi Pay): сервер выставляет счёт на номер покупателя → страница /pay/<заказ> ждёт оплату.
+// Kaspi (напрямую от кассира Kaspi Pay): сервер создаёт QR на сумму заказа → страница /pay/<заказ> показывает его и ждёт оплату.
+// Номер телефона не спрашивается (2026-12-11: счёт на номер позволял слать чужим людям счета от магазина).
 // Выдачу делает плагин WiseDelivery. Оплата картой (Robokassa) на сервере осталась, но в корзине скрыта — магазин не активирован.
 // Промокод (WEB-005): скидку считает только сервер — превью через /api/promocodes/validate, при оформлении /api/checkout
 // пересчитывает всё заново. Код, который не прошёл проверку, оплату блокирует: по полной цене — только после «Убрать».
@@ -20,45 +21,8 @@ const giftProblem = computed(() => giftError(giftOn.value, giftFrom.value, nick.
 // подсказку под полем дарителя показываем, когда что-то введено (пустое поле — просто блок кнопки)
 const giftHint = computed(() => (giftOn.value && giftFrom.value.trim() ? giftProblem.value : null))
 const method = 'kaspi' as const
-// номер Kaspi: 10 цифр после «+7» (747 131 14 61); точную проверку делает сервер (normalizeKzPhone)
-const phone = ref('')
 const methodReady = computed(() => methods.value?.kaspi ?? false)
 
-function phoneDigits(raw: string, prev: string): string {
-  let d = raw.replace(/\D/g, '')
-  if (d.length > 10) {
-    // номер уже полный, дописали лишнюю цифру — оставляем как был
-    if (prev.length === 10 && d.startsWith(prev)) return prev
-    // вставили полный номер: +7 747…, 8 747…, 7 747…
-    if (d.startsWith('7') || d.startsWith('8')) d = d.slice(1)
-  }
-  return d.slice(0, 10)
-}
-// (747) 131-14-61 — по мере ввода
-function formatPhone(d: string): string {
-  if (!d) return ''
-  let out = `(${d.slice(0, 3)}`
-  if (d.length > 3) out += `) ${d.slice(3, 6)}`
-  if (d.length > 6) out += `-${d.slice(6, 8)}`
-  if (d.length > 8) out += `-${d.slice(8, 10)}`
-  return out
-}
-const phoneShown = computed(() => formatPhone(phone.value))
-// вставили 12+ цифр — это номер карты, а не телефон
-const cardLike = ref(false)
-function onPhoneInput(event: Event) {
-  const input = event.target as HTMLInputElement
-  const raw = input.value.replace(/\D/g, '')
-  cardLike.value = raw.length >= 12 && !(phone.value.length === 10 && raw.startsWith(phone.value))
-  phone.value = cardLike.value ? '' : phoneDigits(input.value, phone.value)
-  input.value = phoneShown.value
-}
-const phoneOk = computed(() => phone.value.length === 10 && phone.value.startsWith('7'))
-const phoneHint = computed(() => {
-  if (cardLike.value) return 'Это номер карты. Нужен номер телефона, к которому привязан Kaspi'
-  if (!phone.value || phoneOk.value) return null
-  return phone.value.startsWith('7') ? `Ещё ${10 - phone.value.length} цифр` : 'Номер казахстанский: после +7 идёт (7__)'
-})
 
 const isSubmitting = ref(false)
 const submitError = ref<string | null>(null)
@@ -121,7 +85,7 @@ const nickOk = computed(() => nick.value.trim().length > 0)
 // разбан — только отдельным заказом (сервер проверит так же)
 const soloError = computed(() => soloConflict(items.value))
 const cartWarnings = computed(() => [...new Set(items.value.map((i) => i.warning).filter((w): w is string => !!w))])
-const canSubmit = computed(() => items.value.length > 0 && nickOk.value && methodReady.value && phoneOk.value
+const canSubmit = computed(() => items.value.length > 0 && nickOk.value && methodReady.value
   && !soloError.value && !giftProblem.value && !promoPending.value && !promoChecking.value && !isSubmitting.value)
 const payLabel = computed(() => {
   if (isSubmitting.value) return 'Оформляем…'
@@ -129,10 +93,9 @@ const payLabel = computed(() => {
   if (!methodReady.value) return 'Оплата временно недоступна'
   if (!nickOk.value) return giftOn.value ? 'Укажите ник получателя' : 'Укажите ник в игре'
   if (giftProblem.value) return 'Укажите свой ник — от кого подарок'
-  if (!phoneOk.value) return 'Укажите номер Kaspi'
   if (promoChecking.value) return 'Проверяем промокод…'
   if (promoPending.value) return 'Примените или уберите промокод'
-  return 'Выставить счёт в Kaspi'
+  return 'Оплатить через Kaspi QR'
 })
 
 function errorMessage(error: unknown, fallback = 'Не получилось перейти к оплате. Попробуйте ещё раз.'): string {
@@ -148,7 +111,7 @@ async function submitOrder() {
     const res = await $fetch<{ pay?: string }>('/api/checkout', {
       method: 'POST',
       body: {
-        nick: nick.value.trim(), items: items.value.map((i) => ({ slug: i.slug, qty: i.qty })), method, phone: `+7${phone.value}`,
+        nick: nick.value.trim(), items: items.value.map((i) => ({ slug: i.slug, qty: i.qty })), method,
         promo: promo.value?.code, source: readStoredSource() ?? undefined, gift: giftOn.value ? giftFrom.value.trim() : undefined,
       },
     })
@@ -163,12 +126,12 @@ async function submitOrder() {
       isSubmitting.value = false
     }
   } catch (error) {
-    // код перестал действовать между превью и оформлением: заказа и счёта нет, скидку снимаем — дальше покупатель
+    // код перестал действовать между превью и оформлением: заказа нет, скидку снимаем — дальше покупатель
     // сам решает: убрать код и платить полную цену или ввести другой
     if ((error as { data?: { data?: { promo?: unknown } } })?.data?.data?.promo === true) {
       promoPreview.value = null
       promoError.value = errorMessage(error)
-      submitError.value = 'Скидка не применилась, счёт не выставлен. Уберите промокод, чтобы оплатить без скидки.'
+      submitError.value = 'Скидка не применилась, заказ не создан. Уберите промокод, чтобы оплатить без скидки.'
     } else {
       submitError.value = errorMessage(error)
     }
@@ -279,23 +242,6 @@ onBeforeUnmount(() => {
           <div class="pm kaspi on">
             <b><img class="pm-logo" src="/icons/kaspi.svg" alt="" width="20" height="20">Kaspi</b>
           </div>
-        </div>
-        <div class="nick-field">
-          <label for="kaspi-phone">Номер Kaspi</label>
-          <div class="phone-input" :class="{ bad: phoneHint }">
-            <span class="cc">+7</span>
-            <input
-              id="kaspi-phone"
-              :value="phoneShown"
-              type="tel"
-              inputmode="numeric"
-              autocomplete="tel-national"
-              placeholder="(___) ___-__-__"
-              @input="onPhoneInput"
-              @change="onPhoneInput"
-            >
-          </div>
-          <small v-if="phoneHint" class="phone-hint">{{ phoneHint }}</small>
         </div>
         <div class="nick-field">
           <label for="promo-code">Промокод</label>

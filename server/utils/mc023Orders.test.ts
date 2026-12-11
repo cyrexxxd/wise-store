@@ -194,7 +194,7 @@ const cfg: KaspiPosConfig = {
 }
 let invoiceNo = 900
 const kaspiposFetch: FetchFn = async (url) => {
-  if (new URL(url).pathname === '/v01/remote/create') return { status: 200, json: async () => ({ StatusCode: 0, Message: 'OK', Data: { QrOperationId: ++invoiceNo } }) }
+  if (new URL(url).pathname === '/v01/qr-token/create') { ++invoiceNo; return { status: 200, json: async () => ({ StatusCode: 0, Message: 'OK', Data: { QrOperationId: invoiceNo, QrToken: `https://qr.kaspi.kz/${invoiceNo}` } }) } }
   return { status: 404, json: async () => ({}) }
 }
 let ipNo = 0
@@ -251,7 +251,7 @@ describe('checkout: источник, подарок, бонус', () => {
     const o = await lastOrder()
     expect(o.first_bonus_claws).toBe(125)
     const ref = (await db.query<{ provider_ref: string }>('SELECT provider_ref FROM orders WHERE inv_id = $1', [o.inv_id]))[0]!.provider_ref
-    expect(await applyKaspiPosInvoice(db, { id: Number(ref), status: 'paid', rawStatus: 'Processed', amountKzt: 1250, returnedKzt: 0 }, { allowTestDelivery: false })).toBe('paid')
+    expect(await applyKaspiPosInvoice(db, { id: Number(ref.slice(3)), ref, status: 'paid', rawStatus: 'Processed', amountKzt: 1250, returnedKzt: 0 }, { allowTestDelivery: false })).toBe('paid')
     expect(await commands(o.inv_id)).toEqual(['claws deliver {nick} 250 wise-{delivery}', 'claws deliver {nick} 125 wise-{delivery}', expect.stringContaining('+125 Когтей')])
 
     // у Newbie уже есть оплаченный заказ — следующий бонуса не обещает

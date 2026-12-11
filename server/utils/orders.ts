@@ -97,7 +97,11 @@ CREATE INDEX IF NOT EXISTS promo_uses_due ON promo_uses (hold_until) WHERE state
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS source TEXT;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS gift_from TEXT;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS first_bonus_claws INTEGER;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS kaspi_qr TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS kaspi_qr_expires TIMESTAMPTZ;
 `
+// QR Kaspi (2026-12-11, вместо счёта на номер): kaspi_qr — ссылка из QR (https://qr.kaspi.kz/...), kaspi_qr_expires —
+// до какого момента его можно отсканировать. provider_ref такого заказа — «qr:<QrOperationId>». Только добавление.
 // MC-023: source — метка ?src= (mc/ds/site), gift_from — ник дарителя, first_bonus_claws — Когти за первую покупку:
 // при оформлении — сколько положено, если заказ окажется первым; при оплате markPaid оставляет число (бонус выдан)
 // или ставит 0 (у ника уже был оплаченный заказ). Все три — только добавление, NULL у старых заказов.
@@ -106,7 +110,8 @@ export async function ensureSchema(db: Db): Promise<void> {
   for (const stmt of SCHEMA.split(';').map((s) => s.trim()).filter(Boolean)) await db.query(stmt)
 }
 
-/// Провайдер новых заказов: robokassa (карта) или kaspipos (счёт Kaspi по номеру, напрямую от кассира).
+/// Провайдер новых заказов: robokassa (карта) или kaspipos (Kaspi напрямую от кассира: с 2026-12-11 — QR, provider_ref
+/// «qr:<id>»; старые заказы — счёт по номеру, provider_ref — номер счёта без префикса).
 /// В старых строках БД бывают и другие значения provider — такие заказы только показываются, не сверяются.
 export type Provider = 'robokassa' | 'kaspipos'
 
@@ -202,28 +207,36 @@ export async function refundOrder(db: Db, invId: number): Promise<{ undelivered:
   }).finally(markOpenWorkDirty)
 }
 
-export interface KaspiOrderToSync { invId: number; providerRef: string | null; providerStatus: string | null; ageSeconds: number }
+export interface KaspiOrderToSync {
+  invId: number; providerRef: string | null; providerStatus: string | null; ageSeconds: number
+  /** Срок QR (мс эпохи) — для заказов с QR; у счетов по номеру null. */
+  qrExpiresAtMs: number | null
+}
 
 /// Неоплаченные заказы кассира Kaspi (kaspipos) моложе 25 ч (счёт живёт 24 ч) — для фоновой сверки со статусом в Kaspi.
 /// Без заказов, у которых счёта точно нет (не привязан и помечен error), и без окончательных статусов
 /// (отклонён/истёк — у Kaspi в оплату не переходят). Заказы других провайдеров сюда не попадают.
 export async function kaspiOrdersToSync(db: Db, limit = 100): Promise<KaspiOrderToSync[]> {
-  const rows = await db.query<{ inv_id: number; provider_ref: string | null; provider_status: string | null; age: string }>(
-    `SELECT inv_id, provider_ref, provider_status, extract(epoch FROM now() - created_at)::int::text AS age FROM orders
+  const rows = await db.query<{ inv_id: number; provider_ref: string | null; provider_status: string | null; age: string; qr_exp: string | null }>(
+    `SELECT inv_id, provider_ref, provider_status, extract(epoch FROM now() - created_at)::int::text AS age,
+            (extract(epoch FROM kaspi_qr_expires) * 1000)::bigint::text AS qr_exp FROM orders
       WHERE provider = 'kaspipos' AND status = 'pending' AND created_at > now() - interval '25 hours'
         AND NOT (provider_ref IS NULL AND coalesce(provider_status, '') = 'error')
-        AND coalesce(provider_status, '') NOT IN ('cancelled', 'expired')
+        AND coalesce(provider_status, '') NOT IN ('cancelled', 'expired', 'qr_expired')
       ORDER BY created_at DESC LIMIT $1`,
     [limit],
   )
-  return rows.map((r) => ({ invId: Number(r.inv_id), providerRef: r.provider_ref, providerStatus: r.provider_status, ageSeconds: Number(r.age) }))
+  return rows.map((r) => ({ invId: Number(r.inv_id), providerRef: r.provider_ref, providerStatus: r.provider_status, ageSeconds: Number(r.age),
+    qrExpiresAtMs: r.qr_exp === null ? null : Number(r.qr_exp) }))
 }
 
 /// Оплаченные заказы кассира Kaspi (kaspipos) с ещё не выданными строками — проверить, не вернули ли деньги:
 /// вебхука о возврате у Kaspi нет, а невыданное после возврата выдавать нельзя (игрок не в сети, владелец вернул).
+/// Только счета по номеру: у оплаты по QR сумму возвратов в статусе Kaspi не видно — возврат QR-заказа снимается вручную.
 export async function kaspiposPaidUndelivered(db: Db, limit = 20): Promise<Array<{ invId: number; providerRef: string }>> {
   const rows = await db.query<{ inv_id: number; provider_ref: string }>(
     `SELECT o.inv_id, o.provider_ref FROM orders o WHERE o.provider = 'kaspipos' AND o.status = 'paid' AND o.provider_ref IS NOT NULL
+        AND o.provider_ref NOT LIKE 'qr:%'
         AND o.paid_at > now() - interval '25 hours'
         AND EXISTS (SELECT 1 FROM deliveries d WHERE d.inv_id = o.inv_id AND d.status IN ('pending', 'claimed'))
       ORDER BY o.paid_at DESC LIMIT $1`,
@@ -237,16 +250,21 @@ export async function kaspiposPaidUndelivered(db: Db, limit = 20): Promise<Array
 /// lost сюда НЕ входит: счёт мог создаться и ещё ищется — резерв держится до hold_until (25 ч).
 const RELEASE_PROMO_ON = new Set(['cancelled', 'expired', 'error'])
 
-export async function setProviderStatus(db: Db, invId: number, status: string): Promise<void> {
+/// expectRef (если передан) — статус пишется, только пока у заказа этот provider_ref: ответ Kaspi о прежнем QR,
+/// пришедший после замены QR, новый QR не отменяет и резерв промокода не освобождает.
+export async function setProviderStatus(db: Db, invId: number, status: string, expectRef?: string | null): Promise<void> {
+  const sql = expectRef === undefined
+    ? 'UPDATE orders SET provider_status = $2 WHERE inv_id = $1 RETURNING inv_id'
+    : 'UPDATE orders SET provider_status = $2 WHERE inv_id = $1 AND provider_ref IS NOT DISTINCT FROM $3 RETURNING inv_id'
+  const params = expectRef === undefined ? [invId, status] : [invId, status, expectRef]
   if (!RELEASE_PROMO_ON.has(status)) {
-    await db.query('UPDATE orders SET provider_status = $2 WHERE inv_id = $1', [invId, status])
+    await db.query(sql, params)
     return
   }
   // одной транзакцией; UPDATE блокирует строку заказа — как FOR UPDATE в markPaid, поэтому освобождение
   // и списание резерва одного заказа идут строго по очереди
   await db.tx(async (q) => {
-    await q.query('UPDATE orders SET provider_status = $2 WHERE inv_id = $1', [invId, status])
-    await releasePromoUse(q, invId)
+    if ((await q.query(sql, params)).length) await releasePromoUse(q, invId)
   })
 }
 
@@ -260,13 +278,40 @@ export interface OrderView {
   amountKzt: number
   isTest: boolean
   createdAt: string
+  /** QR Kaspi: ссылка из QR и срок сканирования (ISO); у счетов по номеру и других провайдеров null. */
+  kaspiQr: string | null
+  kaspiQrExpires: string | null
 }
 
-const ORDER_VIEW = `inv_id, status, provider, provider_ref, provider_status, amount_kzt, is_test, created_at::text AS created_at`
+const ORDER_VIEW = `inv_id, status, provider, provider_ref, provider_status, amount_kzt, is_test, created_at::text AS created_at,
+  kaspi_qr, to_char(kaspi_qr_expires AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS kaspi_qr_expires`
 const toView = (r: Record<string, unknown>): OrderView => ({
   invId: Number(r.inv_id), status: String(r.status), provider: String(r.provider), providerRef: (r.provider_ref as string) ?? null,
   providerStatus: (r.provider_status as string) ?? null, amountKzt: Number(r.amount_kzt), isTest: Boolean(r.is_test), createdAt: String(r.created_at),
+  kaspiQr: (r.kaspi_qr as string) ?? null, kaspiQrExpires: (r.kaspi_qr_expires as string) ?? null,
 })
+
+/// Новый QR выдаётся, пока заказу меньше суток (резерв промокода держится 25 ч).
+export const QR_REFRESH_MAX_AGE_SECONDS = 24 * 3600
+
+/// Возраст заказа по created_at (текст Postgres); не разобрался — считаем заказ свежим.
+export function orderAgeSeconds(order: Pick<OrderView, 'createdAt'>, now = Date.now()): number {
+  const created = Date.parse(order.createdAt)
+  return Number.isFinite(created) ? Math.max(0, (now - created) / 1000) : 0
+}
+
+/// Привязать к заказу QR Kaspi (первый или новый взамен истёкшего). expectRef — какой provider_ref должен стоять
+/// сейчас (null — ещё никакого). Замена — только из qr_expired: если заказ успели оплатить, отменить (резерв промокода
+/// освобождён), обновить QR параллельно или прежний QR снова ожил, запись не делается.
+export async function setKaspiQr(db: Db, invId: number, qr: { ref: string; link: string; expiresAt: Date }, expectRef: string | null): Promise<boolean> {
+  const rows = await db.query(
+    `UPDATE orders SET provider_ref = $2, provider_status = 'pending', kaspi_qr = $3, kaspi_qr_expires = $4
+      WHERE inv_id = $1 AND provider = 'kaspipos' AND status = 'pending' AND provider_ref IS NOT DISTINCT FROM $5
+        AND ($5::text IS NULL OR provider_status = 'qr_expired') RETURNING inv_id`,
+    [invId, qr.ref, qr.link, qr.expiresAt.toISOString(), expectRef],
+  )
+  return rows.length > 0
+}
 
 /// Заказ для страницы ожидания оплаты — только по паре (номер, секретный токен).
 export async function orderByToken(db: Db, invId: number, token: string): Promise<OrderView | null> {

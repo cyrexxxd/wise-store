@@ -1,7 +1,9 @@
 /// Kaspi Pay напрямую, от имени кассира — порт нужной части tapter-dev/kaspi-pos-automation (MIT,
 /// https://github.com/tapter-dev/kaspi-pos-automation): подпись запросов (src/crypto.js, src/helpers.js),
-/// счёт по номеру и его статус (src/routes/invoice.js, src/routes/history.js). Возвраты, QR и вход сюда
-/// не перенесены: возврат делает владелец в приложении Kaspi Pay, вход — scripts/kaspipos-login.mjs.
+/// счёт по номеру и его статус (src/routes/invoice.js, src/routes/history.js), QR и его статус (src/routes/qr.js,
+/// src/polling.js). С 2026-12-11 новые заказы — только QR: счёт на номер позволял слать чужим людям счета от магазина.
+/// Счета по номеру остались только для сверки старых заказов. Возвраты и вход сюда не перенесены: возврат делает
+/// владелец в приложении Kaspi Pay, вход — scripts/kaspipos-login.mjs.
 ///
 /// Официального API у Kaspi нет: сервер представляется приложением Kaspi Pay (iOS). Устройство (ключ ECDSA,
 /// deviceId, installId) и сессия кассира (tokenSN + секрет vtoken) — из env Render, на диск ничего не пишется.
@@ -132,8 +134,7 @@ export class KaspiPosError extends Error {
     this.sessionDead = oldVersion || httpStatus === 401 || (statusCode !== null && SESSION_DEAD_CODES.has(statusCode))
   }
 
-  /** Kaspi внятно отказал (ответ с кодом, не 5xx, не отказ сессии) — счёта точно нет. Всё прочее (5xx, пустое/чужое
-   *  тело) — как сбой сети: счёт мог создаться, его найдёт сверка. */
+  /** Kaspi внятно отказал (ответ с кодом, не 5xx, не отказ сессии). Всё прочее (5xx, пустое/чужое тело) — как сбой сети. */
   get definitiveRejection(): boolean {
     return !this.sessionDead && this.httpStatus < 500 && this.statusCode !== null && this.statusCode !== 0
   }
@@ -159,25 +160,12 @@ async function call<T>(cfg: KaspiPosConfig, fetchFn: FetchFn, method: 'GET' | 'P
   return data.Data
 }
 
-/// Номер для Kaspi: 7XXXXXXXXXX (11 цифр). Принимает формат normalizeKzPhone — 8XXXXXXXXXX.
-export function kaspiPhone(phone8: string): string {
-  if (!/^8\d{10}$/.test(phone8)) throw new Error('номер не в формате 8XXXXXXXXXX')
-  return `7${phone8.slice(1)}`
-}
+/// Выставление счёта на номер (/v01/remote/create) удалено 2026-12-11: им слали чужим людям счета от магазина.
+/// Для старых заказов осталась только сверка статуса счёта (getRemoteInvoice).
 
-/// Счёт по номеру. Ключа идемпотентности у Kaspi нет — одна попытка; при сбое сети счёт ищут по комментарию.
-export async function createRemoteInvoice(cfg: KaspiPosConfig, fetchFn: FetchFn,
-  order: { phone8: string; kzt: number; comment: string }): Promise<number> {
-  if (!Number.isInteger(order.kzt) || order.kzt <= 0) throw new Error(`сумма Kaspi только целыми тенге: ${order.kzt}`)
-  const data = await call<{ QrOperationId?: number }>(cfg, fetchFn, 'POST', '/v01/remote/create',
-    { PhoneNumber: kaspiPhone(order.phone8), Amount: order.kzt, Comment: order.comment })
-  // успех без номера счёта — непонятный ответ: как сбой (код null), сверка поищет счёт по комментарию
-  if (typeof data.QrOperationId !== 'number') throw new KaspiPosError('Kaspi не вернул номер счёта', 200, null)
-  return data.QrOperationId
-}
-
-/// Статус счёта в нашем словаре (его понимают страница ожидания и лимиты).
-export type KaspiStatus = 'pending' | 'paid' | 'cancelled' | 'expired' | 'unknown'
+/// Статус счёта в нашем словаре (его понимают страница ожидания и лимиты). qr_expired — QR не отсканировали
+/// вовремя: заказ ждёт, покупатель может получить новый QR (резерв промокода при этом держится).
+export type KaspiStatus = 'pending' | 'paid' | 'cancelled' | 'expired' | 'qr_expired' | 'unknown'
 
 export function mapStatus(raw: unknown): KaspiStatus {
   switch (raw) {
@@ -202,6 +190,8 @@ export function parseKzt(text: unknown): number | null {
 
 export interface KaspiInvoice {
   id: number
+  /** provider_ref заказа: номер счёта или «qr:<id>». */
+  ref: string
   rawStatus: string
   status: KaspiStatus
   amountKzt: number | null
@@ -215,6 +205,7 @@ export async function getRemoteInvoice(cfg: KaspiPosConfig, fetchFn: FetchFn, id
   return {
     // id — запрошенный: по нему заказ привязан (provider_ref), даже если Kaspi вернёт в Id другое
     id,
+    ref: String(id),
     rawStatus: String(d.Status ?? ''),
     status: mapStatus(d.Status),
     amountKzt: parseKzt(d.Amount),
@@ -252,6 +243,81 @@ export async function checkSession(cfg: KaspiPosConfig, fetchFn: FetchFn): Promi
   }
 }
 
+// ─── QR ───
+
+/// provider_ref заказа с QR.
+export const QR_REF_PREFIX = 'qr:'
+export const isQrRef = (ref: string | null): boolean => !!ref && ref.startsWith(QR_REF_PREFIX)
+
+/// Сколько QR ждёт сканирования, если Kaspi не прислал своё значение (qrCodeScanWaitTimeout у tapter — 180 с).
+const QR_SCAN_SECONDS_DEFAULT = 180
+
+export interface KaspiQr {
+  id: number
+  ref: string
+  /** Ссылка из QR (https://qr.kaspi.kz/...) — её кодирует картинка. */
+  link: string
+  /** До какого момента QR можно отсканировать — по нашим часам (ExpireDate Kaspi отдаёт без часового пояса). */
+  expiresAt: Date
+}
+
+/// QR на сумму заказа. Никому ничего не отправляется: оплатить может только тот, кто видит QR на странице заказа.
+export async function createQr(cfg: KaspiPosConfig, fetchFn: FetchFn, kzt: number, now = new Date()): Promise<KaspiQr> {
+  if (!Number.isInteger(kzt) || kzt <= 0) throw new Error(`сумма Kaspi только целыми тенге: ${kzt}`)
+  const d = await call<{ QrOperationId?: number; QrToken?: string; QrPaymentBehaviorOptions?: { qrCodeScanWaitTimeout?: unknown } }>(
+    cfg, fetchFn, 'POST', '/v01/qr-token/create',
+    // координаты — как у tapter (Алматы): приложение кассира всегда их шлёт
+    { PaymentAmount: kzt, DeviceInterface: 'Pos', Latitude: 43.204643483375889, Longitude: 76.891962364115912 })
+  if (typeof d.QrOperationId !== 'number' || typeof d.QrToken !== 'string' || !/^https:\/\//.test(d.QrToken)) {
+    throw new KaspiPosError('Kaspi не вернул QR', 200, null)
+  }
+  const wait = Number(d.QrPaymentBehaviorOptions?.qrCodeScanWaitTimeout)
+  const seconds = Number.isFinite(wait) && wait >= 30 && wait <= 3600 ? wait : QR_SCAN_SECONDS_DEFAULT
+  return { id: d.QrOperationId, ref: `${QR_REF_PREFIX}${d.QrOperationId}`, link: d.QrToken, expiresAt: new Date(now.getTime() + seconds * 1000) }
+}
+
+/// Ссылка «Оплатить в Kaspi» для телефона, где QR не отсканировать (так её строит tapter).
+export function qrPayLink(link: string): string {
+  return link.replace('https://qr.kaspi.kz/', 'https://pay.kaspi.kz/pay/')
+}
+
+/// Статусы QR — по src/polling.js tapter. QrTokenCreated — ещё не отсканирован, Wait — отсканирован, покупатель
+/// подтверждает. Незнакомый — не отказ: заказ ждёт.
+const QR_FAILED = new Set(['CancelledByUser', 'NotConfirmedByUser', 'CancelledByExternalSource', 'ProcessingFailed', 'Rejected',
+  'InsufficientFunds', 'InsufficientFundsError', 'Error', 'IrisSrcBlockCode1', 'IrisSrcBlockCode3', 'IrisSrcBlockCode9',
+  'IrisDestBlockCode3', 'IrisDestBlockCode5', 'IrisDestBlockCode7', 'IrisDestBlockCode10'])
+
+export function mapQrStatus(raw: unknown): KaspiStatus {
+  if (raw === 'QrTokenCreated' || raw === 'Wait') return 'pending'
+  if (raw === 'Processed') return 'paid'
+  if (raw === 'QrTokenDiscarded' || raw === 'Expired') return 'qr_expired'
+  if (typeof raw === 'string' && QR_FAILED.has(raw)) return 'cancelled'
+  return 'unknown'
+}
+
+/// Запас после срока QR, прежде чем считать неотсканированный QR истёкшим (часы Kaspi и наши расходятся).
+export const QR_EXPIRE_GRACE_MS = 60_000
+
+/// Статус QR. Не отсканированный (QrTokenCreated) после срока считается истёкшим — Kaspi сам так не отвечает
+/// (tapter делает то же по ExpireDate). Сумма — из ответа, если Kaspi её отдал; иначе null (решает сверка).
+export async function getQrStatus(cfg: KaspiPosConfig, fetchFn: FetchFn, id: number, expiresAtMs: number | null, nowMs = Date.now()): Promise<KaspiInvoice> {
+  const d = await call<{ Status?: string; Amount?: unknown; PaymentAmount?: unknown }>(cfg, fetchFn, 'GET', `/v02/kaspi-qr/status?qrOperationId=${id}`)
+  const rawStatus = String(d.Status ?? '')
+  let status = mapQrStatus(d.Status)
+  if (rawStatus === 'QrTokenCreated' && expiresAtMs !== null && nowMs > expiresAtMs + QR_EXPIRE_GRACE_MS) status = 'qr_expired'
+  return { id, ref: `${QR_REF_PREFIX}${id}`, rawStatus, status, amountKzt: parseKzt(d.Amount ?? d.PaymentAmount), returnedKzt: 0 }
+}
+
+/// Статус по provider_ref заказа: «qr:<id>» — QR, иначе счёт по номеру (старые заказы).
+export async function getKaspiStatus(cfg: KaspiPosConfig, fetchFn: FetchFn, ref: string, qrExpiresAtMs: number | null): Promise<KaspiInvoice> {
+  if (isQrRef(ref)) {
+    const id = Number(ref.slice(QR_REF_PREFIX.length))
+    if (!Number.isSafeInteger(id) || id <= 0) throw new Error(`неверный provider_ref QR: ${ref}`)
+    return getQrStatus(cfg, fetchFn, id, qrExpiresAtMs)
+  }
+  return getRemoteInvoice(cfg, fetchFn, Number(ref))
+}
+
 /// Префикс комментария заказа — по нему счёт находится в истории Kaspi. «#12:» не совпадёт с «#123:».
 export function commentPrefix(invId: number): string {
   return `Wise Store #${invId}:`
@@ -263,9 +329,8 @@ export function invoiceDescription(invId: number, what: string): string {
   return `Wise Store #${invId}: ${what}`.slice(0, 60)
 }
 
-/// Понятный покупателю текст по ошибке Kaspi при выставлении счёта.
+/// Понятный покупателю текст по ошибке Kaspi при создании QR.
 export function kaspiUserMessage(e: unknown): string {
   if (e instanceof KaspiPosError && e.sessionDead) return 'Оплата через Kaspi временно недоступна. Попробуйте позже.'
-  if (e instanceof KaspiPosError && e.definitiveRejection) return 'Проверьте номер: на него должен быть зарегистрирован Kaspi.'
   return 'Kaspi сейчас не отвечает. Попробуйте ещё раз через минуту.'
 }

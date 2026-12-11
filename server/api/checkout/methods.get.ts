@@ -4,8 +4,8 @@
 import { FLAGS } from '../../utils/catalog'
 
 export default defineEventHandler(() => ({
-  // без секрета хэша номера (NUXT_PHONE_HASH_SECRET) checkout отвечает 503 — Kaspi не показываем
-  kaspi: Boolean(useRuntimeConfig().phoneHashSecret) && useKaspiPos() !== null && !kaspiPosDead(),
+  // с 2026-12-11 Kaspi — QR без номера телефона: секрет хэша номера больше не нужен
+  kaspi: useKaspiPos() !== null && !kaspiPosDead(),
   card: useRobokassa() !== null,
   firstPurchaseBonus: FLAGS.firstPurchaseBonus,
 }))

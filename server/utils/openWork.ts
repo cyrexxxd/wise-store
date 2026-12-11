@@ -22,6 +22,8 @@ export interface WatchedOrder {
   providerRef: string | null
   providerStatus: string | null
   createdAtMs: number
+  /** Срок QR (мс эпохи); у счетов по номеру null. */
+  qrExpiresAtMs: number | null
 }
 
 export interface PaidOpenOrder {

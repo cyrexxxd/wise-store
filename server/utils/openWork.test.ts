@@ -155,7 +155,7 @@ describe('full sync schedule', () => {
   })
 
   it('a failed read changes nothing and stays due', async () => {
-    const o: WatchedOrder = { invId: 5, providerRef: '1', providerStatus: 'pending', createdAtMs: T0 }
+    const o: WatchedOrder = { invId: 5, providerRef: '1', providerStatus: 'pending', createdAtMs: T0, qrExpiresAtMs: null }
     await syncOpenWork(T0, async () => ({ gameNicks: ['notch'], unpaid: [o], paidOpen: [] }))
     markOpenWorkDirty()
     await expect(syncOpenWork(T0 + 1, async () => { throw new Error('db down') })).rejects.toThrow('db down')
@@ -165,15 +165,15 @@ describe('full sync schedule', () => {
   })
 
   it('keeps applied signatures of orders still on the lists and forgets the rest', async () => {
-    const o: WatchedOrder = { invId: 5, providerRef: '1', providerStatus: 'pending', createdAtMs: T0 }
+    const o: WatchedOrder = { invId: 5, providerRef: '1', providerStatus: 'pending', createdAtMs: T0, qrExpiresAtMs: null }
     await syncOpenWork(T0, async () => ({ gameNicks: [], unpaid: [o], paidOpen: [] }))
-    rememberInvoice(5, 'paid|Processed|500|0')
+    rememberInvoice(5, '1|paid|Processed|500|0')
     // заказ оплачен: ушёл из неоплаченных в «оплачен, не выдан» — подпись та же, в базу идти не нужно
     await syncOpenWork(T0 + 1, async () => ({ gameNicks: ['notch'], unpaid: [], paidOpen: [{ invId: 5, providerRef: '1' }] }))
-    expect(invoiceUnchanged(5, 'paid|Processed|500|0')).toBe(true)
+    expect(invoiceUnchanged(5, '1|paid|Processed|500|0')).toBe(true)
     expect(watchedPaidOpen()).toEqual([{ invId: 5, providerRef: '1' }])
     await syncOpenWork(T0 + 2, async () => empty)
-    expect(invoiceUnchanged(5, 'paid|Processed|500|0')).toBe(false)
+    expect(invoiceUnchanged(5, '1|paid|Processed|500|0')).toBe(false)
   })
 })
 
@@ -194,7 +194,7 @@ const cfg: KaspiPosConfig = {
   baseUrl: 'https://kaspi.test',
 }
 const opts = { allowTestDelivery: false }
-const invoice = (over: Partial<KaspiInvoice> = {}): KaspiInvoice => ({ id: 777, rawStatus: 'Processed', status: 'paid', amountKzt: 500, returnedKzt: 0, ...over })
+const invoice = (over: Partial<KaspiInvoice> = {}): KaspiInvoice => ({ id: 777, ref: '777', rawStatus: 'Processed', status: 'paid', amountKzt: 500, returnedKzt: 0, ...over })
 
 describe('with a real database', () => {
   let db: Db
@@ -215,7 +215,7 @@ describe('with a real database', () => {
   }
   const snapshot = async (): Promise<OpenWorkSnapshot> => ({
     gameNicks: await openGameNicks(db),
-    unpaid: (await kaspiOrdersToSync(db)).map((o) => ({ invId: o.invId, providerRef: o.providerRef, providerStatus: o.providerStatus, createdAtMs: Date.now() - o.ageSeconds * 1000 })),
+    unpaid: (await kaspiOrdersToSync(db)).map((o) => ({ invId: o.invId, providerRef: o.providerRef, providerStatus: o.providerStatus, createdAtMs: Date.now() - o.ageSeconds * 1000, qrExpiresAtMs: o.qrExpiresAtMs })),
     paidOpen: await kaspiposPaidUndelivered(db),
   })
 

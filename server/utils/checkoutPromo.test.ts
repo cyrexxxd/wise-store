@@ -26,7 +26,7 @@ function pgliteDb(pg: PGlite): Db {
 }
 
 let db: Db
-/// ответ мока Kaspi на выставление счёта; запросы записываются
+/// ответ мока Kaspi на создание QR; запросы записываются
 let kaspiCreate: () => Promise<{ status: number; json: () => Promise<unknown> }>
 let kaspiCalls: Array<{ path: string; body: Record<string, unknown> }>
 let discordPosts: string[]
@@ -35,7 +35,7 @@ let ipNo = 0
 const kaspiposFetch: FetchFn = async (url, init) => {
   const path = new URL(url).pathname
   kaspiCalls.push({ path, body: init.body ? JSON.parse(init.body) : {} })
-  if (path === '/v01/remote/create') return kaspiCreate()
+  if (path === '/v01/qr-token/create') return kaspiCreate()
   return { status: 404, json: async () => ({}) }
 }
 const kaspiOk = (Data: unknown) => async () => ({ status: 200, json: async () => ({ StatusCode: 0, Message: 'OK', Data }) })
@@ -73,7 +73,7 @@ beforeEach(async () => {
   await ensureSchema(db)
   kaspiCalls = []
   discordPosts = []
-  kaspiCreate = kaspiOk({ QrOperationId: 555 })
+  kaspiCreate = kaspiOk({ QrOperationId: 555, QrToken: 'https://qr.kaspi.kz/555' })
   await createPromoCode(db, { code: 'ROLES15', kind: 'percent', value: 15, scope: 'type', scopeType: 'rank', scopeSlugs: null, expiresAt: null, maxUses: 1 })
 })
 
@@ -81,7 +81,7 @@ const checkout = async (body: unknown) => (await import('../api/checkout.post'))
 const validate = async (body: unknown) => (await import('../api/promocodes/validate.post')).default(post(body) as never) as Promise<Record<string, unknown>>
 // роль CAT 1599 + 100 Когтей 500: 15% только с роли = 239.85 → 240, к оплате 1859
 const cart = [{ slug: 'role-cat', qty: 1 }, { slug: 'claws-100', qty: 1 }]
-const kaspiBody = (promo?: string) => ({ nick: 'Notch', items: cart, method: 'kaspi', phone: '+7 747 131 14 61', promo })
+const kaspiBody = (promo?: string) => ({ nick: 'Notch', items: cart, method: 'kaspi', promo })
 const promoState = async () => (await db.query<{ state: string }>('SELECT state FROM promo_uses'))[0]?.state
 
 describe('checkout with a promo code (PGlite + mocked Kaspi)', () => {
@@ -91,21 +91,22 @@ describe('checkout with a promo code (PGlite + mocked Kaspi)', () => {
 
     const res = await checkout(kaspiBody('roles15'))
     expect(res.pay).toMatch(/^\/pay\/1\?t=[0-9a-f-]{36}$/)
-    // счёт Kaspi — на сумму со скидкой
-    const create = kaspiCalls.find((c) => c.path === '/v01/remote/create')!
-    expect(create.body).toMatchObject({ Amount: 1859, PhoneNumber: '77471311461' })
+    // QR Kaspi — на сумму со скидкой; номера телефона в запросе нет
+    const create = kaspiCalls.find((c) => c.path === '/v01/qr-token/create')!
+    expect(create.body).toMatchObject({ PaymentAmount: 1859 })
+    expect(create.body).not.toHaveProperty('PhoneNumber')
     const [order] = await db.query<Record<string, unknown>>(
       `SELECT amount_kzt::int AS amount, subtotal_kzt::int AS subtotal, discount_kzt::int AS discount, promo_code, provider_ref FROM orders`)
-    expect(order).toEqual({ amount: 1859, subtotal: 2099, discount: 240, promo_code: 'ROLES15', provider_ref: '555' })
+    expect(order).toEqual({ amount: 1859, subtotal: 2099, discount: 240, promo_code: 'ROLES15', provider_ref: 'qr:555' })
     expect(await promoState()).toBe('reserved')
 
     // лимит 1: второй покупатель с тем же кодом уже не оформит — ни заказа, ни счёта
     kaspiCalls = []
-    await expect(checkout({ ...kaspiBody('ROLES15'), phone: '87001234567' })).rejects.toMatchObject({ statusCode: 409, data: { promo: true } })
+    await expect(checkout(kaspiBody('ROLES15'))).rejects.toMatchObject({ statusCode: 409, data: { promo: true } })
     expect(kaspiCalls).toEqual([])
 
     // Kaspi: счёт оплачен на 1859 ₸ → заказ оплачен, резерв засчитан, выдача как без кода
-    const inv = { id: 555, rawStatus: 'Processed', status: 'paid' as const, amountKzt: 1859, returnedKzt: 0 }
+    const inv = { id: 555, ref: 'qr:555', rawStatus: 'Processed', status: 'paid' as const, amountKzt: 1859, returnedKzt: 0 }
     expect(await applyKaspiPosInvoice(db, inv, { allowTestDelivery: false })).toBe('paid')
     expect(await promoState()).toBe('used')
     expect((await db.query('SELECT 1 FROM deliveries')).length).toBe(4)
@@ -123,7 +124,7 @@ describe('checkout with a promo code (PGlite + mocked Kaspi)', () => {
     expect(await db.query('SELECT 1 FROM orders')).toEqual([])
     // без кода покупатель оформляет заказ по полной цене — сам, отдельным запросом
     await checkout(kaspiBody())
-    expect(kaspiCalls.find((c) => c.path === '/v01/remote/create')!.body).toMatchObject({ Amount: 2099 })
+    expect(kaspiCalls.find((c) => c.path === '/v01/qr-token/create')!.body).toMatchObject({ PaymentAmount: 2099 })
   })
 
   it('a code for other products and garbage codes are refused the same neutral way', async () => {
@@ -136,24 +137,25 @@ describe('checkout with a promo code (PGlite + mocked Kaspi)', () => {
     expect(kaspiCalls).toEqual([])
   })
 
-  it('Kaspi definitively refuses the invoice → order marked error and the reservation released', async () => {
+  it('Kaspi refuses the QR → order marked error and the reservation released', async () => {
     kaspiCreate = async () => ({ status: 200, json: async () => ({ StatusCode: -1, Message: 'Клиент не найден' }) })
     await expect(checkout(kaspiBody('ROLES15'))).rejects.toMatchObject({ statusCode: 502 })
     expect((await db.query<{ provider_status: string }>('SELECT provider_status FROM orders'))[0]!.provider_status).toBe('error')
     expect(await promoState()).toBe('released')
     // место в лимите свободно — следующий заказ с кодом проходит
-    kaspiCreate = kaspiOk({ QrOperationId: 556 })
+    kaspiCreate = kaspiOk({ QrOperationId: 556, QrToken: 'https://qr.kaspi.kz/556' })
     await expect(checkout(kaspiBody('ROLES15'))).resolves.toMatchObject({ pay: expect.any(String) })
   })
 
-  it('network failure while invoicing keeps the reservation (the invoice may exist and will be found)', async () => {
+  it('network failure while creating the QR closes the order: nobody saw the QR, so nobody can pay it', async () => {
     kaspiCreate = async () => { throw new Error('socket hang up') }
     const err = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
-      await expect(checkout(kaspiBody('ROLES15'))).resolves.toMatchObject({ pay: expect.any(String) })
+      await expect(checkout(kaspiBody('ROLES15'))).rejects.toMatchObject({ statusCode: 502 })
     } finally {
       err.mockRestore()
     }
-    expect(await promoState()).toBe('reserved')
+    expect((await db.query<{ provider_status: string }>('SELECT provider_status FROM orders'))[0]!.provider_status).toBe('error')
+    expect(await promoState()).toBe('released')
   })
 })

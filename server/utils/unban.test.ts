@@ -38,7 +38,7 @@ let ipNo = 0
 const kaspiposFetch: FetchFn = async (url) => {
   const path = new URL(url).pathname
   kaspiCalls.push(path)
-  if (path === '/v01/remote/create') return { status: 200, json: async () => ({ StatusCode: 0, Message: 'OK', Data: { QrOperationId: ++invoiceNo } }) }
+  if (path === '/v01/qr-token/create') { ++invoiceNo; return { status: 200, json: async () => ({ StatusCode: 0, Message: 'OK', Data: { QrOperationId: invoiceNo, QrToken: `https://qr.kaspi.kz/${invoiceNo}` } }) } }
   return { status: 404, json: async () => ({}) }
 }
 
@@ -104,7 +104,7 @@ const pendingDeliveries = async (online: string) =>
   (await handler('../api/mc/deliveries/pending.get'))(ev({ method: 'GET', query: { limit: '20', online } }) as never) as Promise<Array<{ id: string; nick: string }>>
 async function pay(invId: number) {
   const [o] = await db.query<{ provider_ref: string; amount: number }>('SELECT provider_ref, amount_kzt::int AS amount FROM orders WHERE inv_id = $1', [invId])
-  return applyKaspiPosInvoice(db, { id: Number(o!.provider_ref), rawStatus: 'Processed', status: 'paid', amountKzt: o!.amount, returnedKzt: 0 }, { allowTestDelivery: false })
+  return applyKaspiPosInvoice(db, { id: Number(o!.provider_ref.slice(3)), ref: o!.provider_ref, rawStatus: 'Processed', status: 'paid', amountKzt: o!.amount, returnedKzt: 0 }, { allowTestDelivery: false })
 }
 const invIdOf = (pay: string | undefined) => Number(/\/pay\/(\d+)/.exec(pay ?? '')![1])
 

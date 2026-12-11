@@ -3,11 +3,11 @@ import { PGlite } from '@electric-sql/pglite'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { validateCheckout } from './catalog'
 import {
-  almatyIso, checkSession, commentPrefix, computeTokenSnMac, computeXSign, createRemoteInvoice, findInvoiceByComment, getRemoteInvoice,
-  invoiceDescription, KaspiPosError, kaspiPhone, mapStatus, parseKzt, publicKeyInfo, signedHeaders, type FetchFn, type KaspiPosConfig,
+  almatyIso, checkSession, commentPrefix, computeTokenSnMac, computeXSign, createQr, findInvoiceByComment, getKaspiStatus, getQrStatus, getRemoteInvoice,
+  invoiceDescription, KaspiPosError, mapQrStatus, mapStatus, parseKzt, qrPayLink, publicKeyInfo, signedHeaders, type FetchFn, type KaspiPosConfig,
 } from './kaspipos'
 import { applyKaspiPosInvoice, syncKaspiPosOrder } from './kaspiposSync'
-import { claimPending, confirmDelivery, createOrder, ensureSchema, kaspiInvoicesToday, kaspiOrdersToSync, kaspiposPaidUndelivered, openKaspiInvoicesForPhone, setProviderRef, setProviderStatus, type Db } from './orders'
+import { claimPending, confirmDelivery, createOrder, ensureSchema, kaspiInvoicesToday, kaspiOrdersToSync, kaspiposPaidUndelivered, openKaspiInvoicesForPhone, orderByProviderRef, setKaspiQr, setProviderRef, setProviderStatus, type Db } from './orders'
 
 const key = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
 const cfg: KaspiPosConfig = {
@@ -87,24 +87,65 @@ describe('parsing', () => {
     expect(parseKzt(undefined)).toBeNull()
   })
 
-  it('phone 8XXXXXXXXXX → 7XXXXXXXXXX', () => {
-    expect(kaspiPhone('87001234567')).toBe('77001234567')
-    expect(() => kaspiPhone('7001234567')).toThrow()
+  it('maps QR statuses (tapter polling.js)', () => {
+    expect(mapQrStatus('QrTokenCreated')).toBe('pending')
+    expect(mapQrStatus('Wait')).toBe('pending')
+    expect(mapQrStatus('Processed')).toBe('paid')
+    expect(mapQrStatus('QrTokenDiscarded')).toBe('qr_expired')
+    expect(mapQrStatus('Expired')).toBe('qr_expired')
+    expect(mapQrStatus('CancelledByUser')).toBe('cancelled')
+    expect(mapQrStatus('InsufficientFunds')).toBe('cancelled')
+    expect(mapQrStatus('SomethingNew')).toBe('unknown')
+  })
+
+  it('phone pay link: qr.kaspi.kz → pay.kaspi.kz/pay', () => {
+    expect(qrPayLink('https://qr.kaspi.kz/abc123')).toBe('https://pay.kaspi.kz/pay/abc123')
   })
 })
 
 describe('API client', () => {
-  it('creates an invoice with phone, amount and comment', async () => {
-    const m = mockKaspi({ '/v01/remote/create': () => ok({ QrOperationId: 17827683513 }) })
-    const id = await createRemoteInvoice(cfg, m.fetchFn, { phone8: '87001234567', kzt: 500, comment: 'Wise Store #7: 100 Когтей' })
-    expect(id).toBe(17827683513)
-    expect(JSON.parse(m.calls[0]!.body!)).toEqual({ PhoneNumber: '77001234567', Amount: 500, Comment: 'Wise Store #7: 100 Когтей' })
+  it('creates a QR for the amount — no phone number anywhere', async () => {
+    const m = mockKaspi({ '/v01/qr-token/create': () => ok({ QrOperationId: 17827683513, QrToken: 'https://qr.kaspi.kz/xyz',
+      QrPaymentBehaviorOptions: { qrCodeScanWaitTimeout: '120' } }) })
+    const now = new Date('2026-12-11T12:00:00Z')
+    const qr = await createQr(cfg, m.fetchFn, 500, now)
+    expect(qr).toEqual({ id: 17827683513, ref: 'qr:17827683513', link: 'https://qr.kaspi.kz/xyz', expiresAt: new Date('2026-12-11T12:02:00Z') })
+    const body = JSON.parse(m.calls[0]!.body!)
+    expect(body).toMatchObject({ PaymentAmount: 500, DeviceInterface: 'Pos' })
+    expect(body).not.toHaveProperty('PhoneNumber')
     expect(m.calls[0]!.headers['X-Sign']).toBeTruthy()
+    expect(m.calls.some((c) => c.url.includes('/remote/create'))).toBe(false)
+  })
+
+  it('QR lifetime defaults to 180 s when Kaspi sends none or nonsense; bad amounts are refused before Kaspi', async () => {
+    const m = mockKaspi({ '/v01/qr-token/create': () => ok({ QrOperationId: 1, QrToken: 'https://qr.kaspi.kz/a', QrPaymentBehaviorOptions: { qrCodeScanWaitTimeout: 'x' } }) })
+    const now = new Date('2026-12-11T12:00:00Z')
+    expect((await createQr(cfg, m.fetchFn, 500, now)).expiresAt).toEqual(new Date('2026-12-11T12:03:00Z'))
+    await expect(createQr(cfg, m.fetchFn, 0)).rejects.toThrow()
+    await expect(createQr(cfg, m.fetchFn, 99.5)).rejects.toThrow()
+  })
+
+  it('QR status: unscanned past expiry (+grace) is qr_expired; scanned (Wait) is not; amount is read when present', async () => {
+    const m = mockKaspi({ '/v02/kaspi-qr/status': () => ok({ Status: 'QrTokenCreated' }) })
+    const exp = Date.parse('2026-12-11T12:03:00Z')
+    expect((await getQrStatus(cfg, m.fetchFn, 9, exp, exp + 30_000)).status).toBe('pending')
+    expect((await getQrStatus(cfg, m.fetchFn, 9, exp, exp + 61_000)).status).toBe('qr_expired')
+    const wait = mockKaspi({ '/v02/kaspi-qr/status': () => ok({ Status: 'Wait' }) })
+    expect((await getQrStatus(cfg, wait.fetchFn, 9, exp, exp + 600_000)).status).toBe('pending')
+    const paid = mockKaspi({ '/v02/kaspi-qr/status': () => ok({ Status: 'Processed', Amount: '1 859 ₸' }) })
+    expect(await getKaspiStatus(cfg, paid.fetchFn, 'qr:9', exp)).toEqual({ id: 9, ref: 'qr:9', rawStatus: 'Processed', status: 'paid', amountKzt: 1859, returnedKzt: 0 })
+    expect(paid.calls[0]!.url).toBe('https://kaspi.test/v02/kaspi-qr/status?qrOperationId=9')
+  })
+
+  it('getKaspiStatus: a ref without the qr: prefix is an old phone invoice', async () => {
+    const m = mockKaspi({ '/v02/remote/details': () => ok({ Id: 5, Status: 'RemotePaymentCreated', Amount: '100 ₸' }) })
+    expect((await getKaspiStatus(cfg, m.fetchFn, '5', null)).ref).toBe('5')
+    await expect(getKaspiStatus(cfg, m.fetchFn, 'qr:abc', null)).rejects.toThrow()
   })
 
   it('session eviction (-101001, HTTP 200 without Data) is sessionDead', async () => {
-    const m = mockKaspi({ '/v01/remote/create': () => ({ json: { StatusCode: -101001, Message: 'Был выполнен вход с другого устройства' } }) })
-    const err = await createRemoteInvoice(cfg, m.fetchFn, { phone8: '87001234567', kzt: 500, comment: 'x' }).catch((e) => e)
+    const m = mockKaspi({ '/v01/qr-token/create': () => ({ json: { StatusCode: -101001, Message: 'Был выполнен вход с другого устройства' } }) })
+    const err = await createQr(cfg, m.fetchFn, 500).catch((e) => e)
     expect(err).toBeInstanceOf(KaspiPosError)
     expect(err.sessionDead).toBe(true)
   })
@@ -123,16 +164,16 @@ describe('API client', () => {
   })
 
   it('a business error is a definitive rejection, not sessionDead', async () => {
-    const m = mockKaspi({ '/v01/remote/create': () => ({ json: { StatusCode: -1, Message: 'Клиент не найден' } }) })
-    const err = await createRemoteInvoice(cfg, m.fetchFn, { phone8: '87001234567', kzt: 500, comment: 'x' }).catch((e) => e)
+    const m = mockKaspi({ '/v01/qr-token/create': () => ({ json: { StatusCode: -1, Message: 'Ошибка' } }) })
+    const err = await createQr(cfg, m.fetchFn, 500).catch((e) => e)
     expect(err.sessionDead).toBe(false)
     expect(err.definitiveRejection).toBe(true)
   })
 
-  it('5xx, an unparsable body and success without an invoice number are NOT definitive (the invoice may exist)', async () => {
-    for (const r of [{ status: 502, json: {} }, { json: 'oops' }, { json: { StatusCode: 0, Data: {} } }]) {
-      const m = mockKaspi({ '/v01/remote/create': () => r as { status?: number; json: unknown } })
-      const err = await createRemoteInvoice(cfg, m.fetchFn, { phone8: '87001234567', kzt: 500, comment: 'x' }).catch((e) => e)
+  it('5xx, an unparsable body and success without a QR are NOT definitive', async () => {
+    for (const r of [{ status: 502, json: {} }, { json: 'oops' }, { json: { StatusCode: 0, Data: {} } }, { json: { StatusCode: 0, Data: { QrOperationId: 1, QrToken: 'javascript:x' } } }]) {
+      const m = mockKaspi({ '/v01/qr-token/create': () => r as { status?: number; json: unknown } })
+      const err = await createQr(cfg, m.fetchFn, 500).catch((e) => e)
       expect(err).toBeInstanceOf(KaspiPosError)
       expect(err.definitiveRejection).toBe(false)
       expect(err.sessionDead).toBe(false)
@@ -140,15 +181,15 @@ describe('API client', () => {
   })
 
   it('OldVersionToUpdate hides Kaspi like a dead session', async () => {
-    const m = mockKaspi({ '/v01/remote/create': () => ({ json: { StatusCode: -1, view: { onOpenAlarm: { error: { code: 'OldVersionToUpdate', label: 'Обновите приложение, чтобы войти' } } } } }) })
-    const err = await createRemoteInvoice(cfg, m.fetchFn, { phone8: '87001234567', kzt: 500, comment: 'x' }).catch((e) => e)
+    const m = mockKaspi({ '/v01/qr-token/create': () => ({ json: { StatusCode: -1, view: { onOpenAlarm: { error: { code: 'OldVersionToUpdate', label: 'Обновите приложение, чтобы войти' } } } } }) })
+    const err = await createQr(cfg, m.fetchFn, 500).catch((e) => e)
     expect(err.sessionDead).toBe(true)
     expect(err.definitiveRejection).toBe(false)
   })
 
   it('reads invoice details with returns', async () => {
     const m = mockKaspi({ '/v02/remote/details': () => ok({ Id: 5, Status: 'Processed', Amount: '100 ₸', TotalReturnsAmount: '100 ₸' }) })
-    expect(await getRemoteInvoice(cfg, m.fetchFn, 5)).toEqual({ id: 5, rawStatus: 'Processed', status: 'paid', amountKzt: 100, returnedKzt: 100 })
+    expect(await getRemoteInvoice(cfg, m.fetchFn, 5)).toEqual({ id: 5, ref: '5', rawStatus: 'Processed', status: 'paid', amountKzt: 100, returnedKzt: 100 })
   })
 
   it('finds an invoice by comment prefix: open ones first, then today\'s sales; #12 does not match #123', async () => {
@@ -194,8 +235,8 @@ async function kaspiOrder(slug = 'claws-100', ref: string | null = '777', hash =
   if (ref) await setProviderRef(db, o.invId, ref, 'pending')
   return { ...o, total: v.total }
 }
-const inv = (over: Partial<{ id: number; rawStatus: string; status: 'pending' | 'paid' | 'cancelled' | 'expired' | 'unknown'; amountKzt: number | null; returnedKzt: number }> = {}) =>
-  ({ id: 777, rawStatus: 'Processed', status: 'paid' as const, amountKzt: 500, returnedKzt: 0, ...over })
+const inv = (over: Partial<{ id: number; ref: string; rawStatus: string; status: 'pending' | 'paid' | 'cancelled' | 'expired' | 'qr_expired' | 'unknown'; amountKzt: number | null; returnedKzt: number }> = {}) =>
+  ({ id: 777, ref: String(over.id ?? 777), rawStatus: 'Processed', status: 'paid' as const, amountKzt: 500, returnedKzt: 0, ...over })
 const opts = { allowTestDelivery: false }
 
 describe('applyKaspiPosInvoice', () => {
@@ -276,7 +317,7 @@ describe('syncKaspiPosOrder', () => {
       '/v02/history/operations': () => ok({ DailySets: [{ Operations: [{ Id: 999, Comment: `Wise Store #${o.invId}: 100 Когтей` }] }] }),
       '/v02/remote/details': () => ok({ Id: 999, Status: 'Processed', Amount: `${o.total} ₸`, TotalReturnsAmount: '0 ₸' }),
     })
-    expect(await syncKaspiPosOrder(db, cfg, m.fetchFn, { invId: o.invId, providerRef: null, ageSeconds: 30 }, opts)).toBe('paid')
+    expect(await syncKaspiPosOrder(db, cfg, m.fetchFn, { invId: o.invId, providerRef: null, ageSeconds: 30, qrExpiresAtMs: null }, opts)).toBe('paid')
     expect((await db.query<{ provider_ref: string }>('SELECT provider_ref FROM orders WHERE inv_id = $1', [o.invId]))[0]!.provider_ref).toBe('999')
   })
 
@@ -288,12 +329,12 @@ describe('syncKaspiPosOrder', () => {
       '/v02/history/operations': () => ok({ DailySets: [{ Operations: paidOps }] }),
       '/v02/remote/details': () => ok({ Id: 42, Status: 'Processed', Amount: `${o.total} ₸`, TotalReturnsAmount: '0 ₸' }),
     })
-    expect(await syncKaspiPosOrder(db, cfg, m.fetchFn, { invId: o.invId, providerRef: null, ageSeconds: 700 }, opts)).toBe('not_found')
+    expect(await syncKaspiPosOrder(db, cfg, m.fetchFn, { invId: o.invId, providerRef: null, ageSeconds: 700, qrExpiresAtMs: null }, opts)).toBe('not_found')
     const row = (await db.query<{ provider_status: string }>('SELECT provider_status FROM orders WHERE inv_id = $1', [o.invId]))[0]!
     expect(row.provider_status).toBe('lost')
     expect((await kaspiOrdersToSync(db)).map((x) => x.invId)).toContain(o.invId)
     paidOps = [{ Id: 42, Comment: `Wise Store #${o.invId}: 100 Когтей` }]
-    expect(await syncKaspiPosOrder(db, cfg, m.fetchFn, { invId: o.invId, providerRef: null, ageSeconds: 3000 }, opts)).toBe('paid')
+    expect(await syncKaspiPosOrder(db, cfg, m.fetchFn, { invId: o.invId, providerRef: null, ageSeconds: 3000, qrExpiresAtMs: null }, opts)).toBe('paid')
   })
 
   it('asks sales history for yesterday and today (period code 2) — payment around midnight is found', async () => {
@@ -322,5 +363,68 @@ describe('Kaspi limits', () => {
     await setProviderStatus(db, k1.invId, 'cancelled')
     expect(await openKaspiInvoicesForPhone(db, 'same')).toBe(1)
     expect(await kaspiInvoicesToday(db)).toBe(2)               // бюджет суток считает и отменённые счета
+  })
+})
+
+describe('QR orders (2026-12-11)', () => {
+  async function qrOrder(id = 9) {
+    const o = await kaspiOrder('claws-100', null, null as unknown as string)
+    const expiresAt = new Date(Date.now() + 180_000)
+    expect(await setKaspiQr(db, o.invId, { ref: `qr:${id}`, link: `https://qr.kaspi.kz/${id}`, expiresAt }, null)).toBe(true)
+    return { ...o, expiresAt }
+  }
+
+  it('the QR is stored on the order and the order is synced with its expiry', async () => {
+    const o = await qrOrder()
+    const [row] = await kaspiOrdersToSync(db)
+    expect(row).toMatchObject({ invId: o.invId, providerRef: 'qr:9', providerStatus: 'pending' })
+    expect(Math.abs(row!.qrExpiresAtMs! - o.expiresAt.getTime())).toBeLessThan(1000)
+    expect((await orderByProviderRef(db, 'kaspipos', 'qr:9'))!.kaspiQr).toBe('https://qr.kaspi.kz/9')
+  })
+
+  it('an expired QR leaves the sync list and keeps the order pending; a new QR replaces it only from the expected ref', async () => {
+    const o = await qrOrder()
+    expect(await applyKaspiPosInvoice(db, inv({ id: 9, ref: 'qr:9', status: 'qr_expired', rawStatus: 'QrTokenCreated' }), opts)).toBe('status_saved')
+    expect(await kaspiOrdersToSync(db)).toEqual([])
+    const next = { ref: 'qr:10', link: 'https://qr.kaspi.kz/10', expiresAt: new Date(Date.now() + 180_000) }
+    expect(await setKaspiQr(db, o.invId, next, 'qr:1')).toBe(false)          // параллельное обновление — не затираем
+    expect(await setKaspiQr(db, o.invId, next, 'qr:9')).toBe(true)
+    expect(await kaspiOrdersToSync(db)).toMatchObject([{ providerRef: 'qr:10', providerStatus: 'pending' }])
+  })
+
+  it('a paid QR without an amount in the status is credited with the order amount (the QR is bound to it)', async () => {
+    const o = await qrOrder()
+    expect(await applyKaspiPosInvoice(db, inv({ id: 9, ref: 'qr:9', amountKzt: null }), opts)).toBe('paid')
+    expect((await db.query<{ status: string }>('SELECT status FROM orders WHERE inv_id = $1', [o.invId]))[0]!.status).toBe('paid')
+    // возвраты по QR в статусе не видны — в проверку возвратов QR-заказ не попадает
+    expect(await kaspiposPaidUndelivered(db)).toEqual([])
+    // счёт по номеру с тем же числом не путается с QR
+    expect(await applyKaspiPosInvoice(db, inv({ id: 9, amountKzt: o.total }), opts)).toBe('unknown_invoice')
+  })
+
+  it('a new QR only replaces an expired one: cancelled (reservation released) or still-live QR stays as is', async () => {
+    const o = await qrOrder()
+    const next = { ref: 'qr:10', link: 'https://qr.kaspi.kz/10', expiresAt: new Date(Date.now() + 180_000) }
+    expect(await setKaspiQr(db, o.invId, next, 'qr:9')).toBe(false)          // ещё pending — QR действует
+    await applyKaspiPosInvoice(db, inv({ id: 9, ref: 'qr:9', status: 'cancelled', rawStatus: 'CancelledByUser' }), opts)
+    expect(await setKaspiQr(db, o.invId, next, 'qr:9')).toBe(false)          // отменён — оформлять заново
+  })
+
+  it('a late answer about the replaced QR does not touch the new one', async () => {
+    const o = await qrOrder()
+    await applyKaspiPosInvoice(db, inv({ id: 9, ref: 'qr:9', status: 'qr_expired', rawStatus: 'QrTokenCreated' }), opts)
+    expect(await setKaspiQr(db, o.invId, { ref: 'qr:10', link: 'https://qr.kaspi.kz/10', expiresAt: new Date(Date.now() + 180_000) }, 'qr:9')).toBe(true)
+    // статус прежнего QR, пишущийся по номеру заказа, не перетирает новый QR
+    await setProviderStatus(db, o.invId, 'cancelled', 'qr:9')
+    const row = (await db.query<{ provider_ref: string; provider_status: string }>('SELECT provider_ref, provider_status FROM orders WHERE inv_id = $1', [o.invId]))[0]!
+    expect(row).toEqual({ provider_ref: 'qr:10', provider_status: 'pending' })
+    // а ответ о прежнем QR через сверку и вовсе не находит заказ
+    expect(await applyKaspiPosInvoice(db, inv({ id: 9, ref: 'qr:9', status: 'cancelled', rawStatus: 'CancelledByUser' }), opts)).toBe('unknown_invoice')
+  })
+
+  it('a paid order cannot get a new QR', async () => {
+    const o = await qrOrder()
+    await applyKaspiPosInvoice(db, inv({ id: 9, ref: 'qr:9', amountKzt: o.total }), opts)
+    expect(await setKaspiQr(db, o.invId, { ref: 'qr:11', link: 'https://qr.kaspi.kz/11', expiresAt: new Date() }, 'qr:9')).toBe(false)
   })
 })

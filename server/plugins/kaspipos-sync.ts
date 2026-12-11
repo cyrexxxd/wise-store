@@ -1,5 +1,6 @@
 /// Фоновая сверка заказов Kaspi-кассира (kaspipos). Вебхуков у Kaspi нет, поэтому опрос: заказы моложе часа —
-/// каждые 30 с, старше — раз в 5 минут (счёт живёт 24 ч). Раз в 5 минут — оплаченные с невыданными строками:
+/// каждые 30 с, старше — раз в 5 минут (счёт по номеру живёт 24 ч; QR — минуты, истёкший QR из опроса выпадает,
+/// пока покупатель не попросит новый). Проверка возвратов — только для счетов по номеру (kaspiposPaidUndelivered). Раз в 5 минут — оплаченные с невыданными строками:
 /// если владелец вернул деньги в Kaspi Pay, заказ помечается refunded и невыданное не выдаётся.
 /// Раз в 10 минут, даже без ждущих заказов, проверяется, что сессия кассира жива: умерла — оплата Kaspi скрывается и в лог пишется ошибка (её ловит монитор).
 /// Работает, если заданы NUXT_KASPIPOS_*.
@@ -53,6 +54,7 @@ async function loadSnapshot(cfg: KaspiPosConfig | null): Promise<OpenWorkSnapsho
   const now = Date.now()
   const unpaid = (await kaspiOrdersToSync(db)).map((o) => ({
     invId: o.invId, providerRef: o.providerRef, providerStatus: o.providerStatus, createdAtMs: now - o.ageSeconds * 1000,
+    qrExpiresAtMs: o.qrExpiresAtMs,
   }))
   return { gameNicks, unpaid, paidOpen: await kaspiposPaidUndelivered(db) }
 }
